@@ -1,0 +1,14 @@
+{
+  "yaneuraou": {
+    "url": "https://github.com/yaneurao/YaneuraOu.git",
+    "commit": "0f421391ae311df9df57dcfcb2b4a78a1972bdf8",
+    "checkout": "$YOSC/upstream/YaneuraOu",
+    "objdir": "obj-material128",
+    "note": "oracle (runtime/material128/YO-MATERIAL.exe) と petad は同じ作業コピー・同じ条件でビルドする。中に写すのは solver ヘッダーだけ。"
+  },
+  "solver_header": {
+    "path": "solver/upstream/peta_shock_solver.h",
+    "upstream_path": "source/book/peta_shock_solver.h",
+    "sha256": "23120b611b4b80e2742d64caed67333a595a794b9694af7cd8babe6f384edf64"
+  }
+}

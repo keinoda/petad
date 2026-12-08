@@ -1,0 +1,25 @@
+# 初回コミットの出どころ
+
+初回コミットは、2026-12-08 時点で本番に使われている petad の中身をそのまま写したもの。
+本番機（SHOGI）の作業フォルダー（以下 `$YOSC`）から取った。
+
+| リポジトリ内 | 元の場所 | SHA-256 |
+|---|---|---|
+| src/petad.cpp | tools/petad/petad.cpp（2026-11-04 02:45） | 5f48b034eb6e5da710d02b9605a85ca1319710c6595583f39b1529be56114b58 |
+| build.sh | tools/petad/build.sh | d65af0a9e29d15be9f80e00c0b11e7b91bd77657fbfc8aad1928d2ad394cf927 |
+| tools/drive.py | tools/petad/drive.py | 8255db9ab17fb81171af9355df86e46bcf72eba02148f3f06f16684b493c0589 |
+| tools/load_test.py | tools/petad/load_test.py | ce6953535adc9ca4ee6f2f21692ae9b97be6eaa060838ef473f484c0156d5391 |
+| tools/make_variant.py | tools/petad/make_variant.py | 02c3682d509fbb82b0a2dead75052cbc848fab9726d947ef63f86c2ae975eb17 |
+| solver/upstream/peta_shock_solver.h | upstream/YaneuraOu/source/book/peta_shock_solver.h（0f42139） | 23120b611b4b80e2742d64caed67333a595a794b9694af7cd8babe6f384edf64 |
+| docs/*.md, docs/reports/* | YOSC 直下と reports/ | — |
+| docs/analysis/fable-r2-synthesis.md | Fable 5.2 による検討24件の統合（2026-12-06） | — |
+
+本番のバイナリ（リポジトリには入れない）:
+
+| ファイル | 日時 | SHA-256 |
+|---|---|---|
+| runtime/petad/petad.exe | 2026-11-04 02:45 | c258409e37179a10fb5b62ea5ef4f9a5abb6b4f007c168f5a1cd3927fa1bb930 |
+| runtime/material128/YO-MATERIAL.exe（oracle） | 2026-10-27 09:32 | 62ce95367e494aedc92a598d77c945d7bb97e0e0a4bf8521c493c4c9248bc4cd |
+
+oracle との全量一致の記録は 2026-10-27 のもの（docs/reports/petad-tests-20261027.md）しかない。
+11-04 の petad.cpp・petad.exe で一致を確かめた記録は見つかっていない。
