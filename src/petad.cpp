@@ -2,16 +2,21 @@
 // 正しさの基準は upstream-lock.json のYaneuraOuによる `makebook peta_shock S.ybb out.ybb` の出力とのbyte一致。
 // convert・solve・出力の処理は upstream/YaneuraOu/source/book/makebook2025.cpp (0f421391) の
 // PetaShock::convergence_check / solve_repetition_game / make_output_moves / write_peta_shock_ybb_book を
-// 意味を変えずに移植している。solver本体はupstreamのpeta_shock_solver.hを改変せずに使う。
+// 意味を変えずに移植している。solver本体はupstreamのpeta_shock_solver.hを改変せずに使う(既定の ref)。
 //
 // コマンド(stdinに1行1コマンド、結果は1行JSON):
 //   threads N | load PATH | apply PATH | solve | write PATH | verify-graph | check-retro | stats | quit
+//   solver ref|safe|fast(solve の方式。既定は ref) | solve-compare(ref とも解いて一致を確かめる)
 
 #include "types.h"
 #include "position.h"
 #include "movegen.h"
 #include "misc.h"
 #include "book/peta_shock_solver.h"
+#include "solve_pipeline.h"
+#ifdef PETAD_FAST_SOLVER
+#include PETAD_FAST_SOLVER
+#endif
 
 #include <windows.h>
 #include <psapi.h>
@@ -153,14 +158,8 @@ struct YbbFile {
 struct RawMove { u16 move; s16 value; }; // 黒番化したMove16と、clamp済みの入力評価値。入力順のまま保持する。
 static bool operator==(const RawMove& a, const RawMove& b) { return a.move == b.move && a.value == b.value; }
 
-// upstreamのBookMove相当。leafならdataは評価値(depthは常に0)、内部手ならdataは子の局面番号。
-struct GMove {
-	u16 move; u8 leaf; u8 pad; u32 data;
-	s16 value() const { return s16(u16(data)); }
-	static GMove internal(u16 m, u32 next) { return GMove{m, 0, 0, next}; }
-	static GMove leaf_move(u16 m, s16 v) { return GMove{m, 1, 0, u32(u16(v))}; }
-};
-static bool operator==(const GMove& a, const GMove& b) { return a.move == b.move && a.leaf == b.leaf && a.data == b.data; }
+// upstreamのBookMove相当(定義は solve_pipeline.h)。
+using petad::GMove;
 
 // 局面番号をkey配列への添字として持つ開番地hash表。
 struct IdTable {
@@ -215,6 +214,10 @@ struct Solution {
 
 static State st;
 static Solution sol;
+
+// hash表は load/apply/verify-graph/check-retro の間だけ持つ(常駐させると約268MB。apply は新stateの表を毎回作る)。
+static void ensure_table(State& s) { if (s.table.slot.empty() && s.n) s.table.build(s.key); }
+static void drop_table(State& s) { s.table = IdTable(); }
 
 // ---------------------------------------------------------------- position helpers (upstreamと同じ文字列経路)
 
@@ -404,10 +407,14 @@ static void convert_all(const State& s, vector<u64>& off, vector<GMove>& g) {
 
 static string cmd_load(const string& path) {
 	double t0 = seconds();
+	// 旧stateとsolve結果を先に捨てる(失敗後に旧世代を書き出さない・旧stateを抱えたまま全量を作らない)。
+	st = State();
+	sol = Solution();
 	State s;
 	s.source = path;
 	{
 		YbbFile f(path);
+		if (!f.n) throw std::runtime_error("snapshot has no positions");
 		double t_read = seconds();
 		s.n = f.n;
 		s.sorted = f.strictly_sorted();
@@ -433,8 +440,8 @@ static string cmd_load(const string& path) {
 		double t1 = seconds();
 		convert_all(s, s.g_off, s.g);
 		double t2 = seconds();
+		drop_table(s);
 		st = std::move(s);
-		sol = Solution();
 		std::ostringstream r;
 		r << "{\"ok\":true,\"cmd\":\"load\",\"positions\":" << st.n << ",\"raw_moves\":" << st.raw.size()
 		  << ",\"graph_moves\":" << st.g.size() << ",\"sorted\":" << (st.sorted ? "true" : "false") << "," << os.str()
@@ -445,10 +452,12 @@ static string cmd_load(const string& path) {
 
 // 完成snapshotを受け取り、旧stateとの差分だけを作り直す。旧stateは成功するまで変更しない。
 static string cmd_apply(const string& path) {
+	sol = Solution(); // 失敗しても前の世代のsolve結果を残さない
 	if (!st.n) throw std::runtime_error("apply requires a loaded state");
 	if (!st.sorted) throw std::runtime_error("apply requires the loaded snapshot to be strictly sorted; use load");
 	double t0 = seconds();
 	YbbFile f(path);
+	if (!f.n) throw std::runtime_error("snapshot has no positions");
 	if (!f.strictly_sorted()) throw std::runtime_error("apply requires a strictly sorted snapshot; use load");
 	double t_read = seconds();
 
@@ -546,8 +555,8 @@ static string cmd_apply(const string& path) {
 	});
 	if (missed) throw std::runtime_error("retro parent search missed " + std::to_string(missed.load()) + " edges to deleted positions; state unchanged, use load");
 	double t_graph = seconds();
+	drop_table(s);
 	st = std::move(s);
-	sol = Solution();
 	std::ostringstream r;
 	r << "{\"ok\":true,\"cmd\":\"apply\",\"positions\":" << st.n << ",\"added\":" << added.size() << ",\"deleted\":" << deleted.size()
 	  << ",\"modified\":" << modified << ",\"reconverted\":" << dirty.size() << ",\"graph_moves\":" << st.g.size()
@@ -557,106 +566,71 @@ static string cmd_apply(const string& path) {
 	return r.str();
 }
 
-// upstreamのPetaGraphと同じ見え方をするSolver用グラフ。
-struct PetaGraph {
-	const State& s;
-	vector<u64> offsets;
-	vector<std::pair<Index, Index>> predecessors;
-	explicit PetaGraph(const State& s) : s(s), offsets(s.n + 1, 0) {
-		for (const auto& m : s.g) if (!m.leaf) ++offsets[size_t(m.data) + 1];
-		for (size_t i = 1; i < offsets.size(); ++i) offsets[i] += offsets[i - 1];
-		predecessors.resize(offsets.back());
-		auto cursor = offsets;
-		for (Index v = 0; v < s.n; ++v)
-			for (Index j = 0; j < s.g_off[v + 1] - s.g_off[v]; ++j) {
-				const auto& m = s.g[s.g_off[v] + j];
-				if (!m.leaf) predecessors[cursor[m.data]++] = {v, j};
-			}
-	}
-	const GMove& mv(Index v, Index j) const { return s.g[s.g_off[v / 2] + j]; }
-	Index size() const { return Index(s.n * 2); }
-	int owner(Index v) const { return int(v & 1); }
-	bool checked(Index v) const { return s.checked[v / 2]; }
-	Index degree(Index v) const { return Index(s.g_off[v / 2 + 1] - s.g_off[v / 2]); }
-	Index child(Index v, Index j) const { const auto& m = mv(v, j); return m.leaf ? NONE : Index(m.data * 2 + (1 - (v & 1))); }
-	int score(Index v, Index j) const { return mv(v, j).value(); }
-	template<class F> void parents(Index v, F f) const {
-		for (auto i = offsets[v / 2]; i < offsets[v / 2 + 1]; ++i)
-			f(predecessors[i].first * 2 + (1 - (v & 1)), predecessors[i].second);
-	}
-};
+static petad::GraphData graph_data(const State& s) {
+	return petad::GraphData{s.n, s.g_off.data(), s.g.data(), s.checked.data()};
+}
 
-// upstream PetaShock::solve_repetition_game の移植。
-static string cmd_solve() {
-	using namespace Book::PetaRetrograde;
+// solve の方式。GUI は指定しないので、本番は ref のまま。
+//   ref : 2026-11-04 版と同じ手順(upstream の solver を改変せずに使う)
+//   safe: ref から、必ず通る certify を1回省いたもの(docs/analysis/fable-r2-synthesis.md §2.5 案1)
+//   fast: 高速版 solver(PETAD_FAST_SOLVER を定義してビルドした場合だけ)
+enum class SolveMode { Ref, Safe, Fast };
+static SolveMode g_solve_mode = SolveMode::Ref;
+static const char* mode_name(SolveMode m) { return m == SolveMode::Ref ? "ref" : m == SolveMode::Safe ? "safe" : "fast"; }
+
+static void run_solve(SolveMode mode, const petad::PetaGraph& graph, petad::SolveOutput& out) {
+	switch (mode) {
+	case SolveMode::Ref: petad::solve_reference<Book::PetaRetrograde::Solver>(graph, out); return;
+	case SolveMode::Safe: petad::solve_safe<Book::PetaRetrograde::Solver>(graph, out); return;
+	case SolveMode::Fast:
+#ifdef PETAD_FAST_SOLVER
+		petad_fast::solve(graph, out); return;
+#else
+		throw std::runtime_error("this build has no fast solver");
+#endif
+	}
+}
+
+// upstream PetaShock::solve_repetition_game の移植(手順は solve_pipeline.h)。
+// compare なら ref でも解き、成否・エラー文・出力配列が一致することを確かめる(検証用)。
+static string cmd_solve(bool compare) {
 	if (!st.n) throw std::runtime_error("solve requires a loaded state");
 	double t0 = seconds();
 	sol = Solution();
-	PetaGraph graph(st);
+	petad::PetaGraph graph(graph_data(st));
 	double t_graph = seconds();
-	Solver<PetaGraph> solver(graph);
-	if (!solver.solve()) throw std::runtime_error("peta_shock: " + solver.error);
-	double t_solve = seconds();
-	for (Index v = 0; v < graph.size(); v += 2) {
-		if (solver.values[v] != solver.values[v + 1]) throw std::runtime_error("peta_shock: asymmetric canonical values.");
-		solver.policy[v + 1] = solver.policy[v];
-	}
-	if (!solver.certify()) throw std::runtime_error("peta_shock canonical policy: " + solver.error);
-	if (!solver.prefer_signed_depth(true)) throw std::runtime_error("peta_shock signed-depth policy: " + solver.error);
-	double t_depth = seconds();
+	petad::SolveOutput out;
+	string error;
+	try { run_solve(g_solve_mode, graph, out); }
+	catch (const std::exception& e) { if (!compare) throw; error = e.what(); }
+	string compared;
+	if (compare && g_solve_mode != SolveMode::Ref) {
+		double tc = seconds();
+		petad::SolveOutput ref;
+		string ref_error;
+		try { petad::solve_reference<Book::PetaRetrograde::Solver>(graph, ref); }
+		catch (const std::exception& e) { ref_error = e.what(); }
+		if (ref_error != error)
+			throw std::runtime_error(string("solver ") + mode_name(g_solve_mode) + " differs from ref: error \"" + error + "\" vs \"" + ref_error + "\"");
+		if (!error.empty()) throw std::runtime_error(error);
+		string diff = petad::compare_outputs(ref, out);
+		if (!diff.empty()) throw std::runtime_error(string("solver ") + mode_name(g_solve_mode) + " differs from ref: " + diff);
+		compared = ",\"compared_with_ref\":true,\"ref_total_s\":" + std::to_string(seconds() - tc);
+	} else if (!error.empty()) throw std::runtime_error(error);
 	const u64 n = st.n;
-	auto& selected = sol.selected;
-	selected.resize(n);
-	vector<u16> depth(n, BOOK_DEPTH_MAX);
-	vector<u8> state(n, 0);
-	vector<Index> path;
-	for (Index v = 0; v < n; ++v) selected[v] = solver.policy[2 * v];
-	for (Index root = 0; root < n; ++root) {
-		if (state[root]) continue;
-		auto v = root;
-		path.clear();
-		while (!state[v]) {
-			state[v] = 1;
-			path.push_back(v);
-			const auto& move = st.g[st.g_off[v] + selected[v]];
-			if (move.leaf) break;
-			v = move.data;
-		}
-		while (!path.empty()) {
-			v = path.back(); path.pop_back();
-			const auto& move = st.g[st.g_off[v] + selected[v]];
-			depth[v] = move.leaf ? 0 : u16(std::min(int(depth[move.data]) + 1, int(BOOK_DEPTH_MAX)));
-			state[v] = 2;
-		}
-	}
-	auto& keep = sol.keep_ties;
-	keep.assign(n, 1);
-	auto permits_tie = [&](Index v, Index j) {
-		if (!keep[v / 2]) return j == solver.policy[v];
-		auto w = graph.child(v, j);
-		int d = w == None ? 0 : std::min(int(depth[w / 2]) + 1, int(BOOK_DEPTH_MAX));
-		return solver.edge_value(v, j) == solver.values[v] && d == depth[v / 2];
-	};
-	vector<u8> restricted(graph.size(), 0);
-	solver.certify_with(permits_tie, &restricted);
-	for (Index v = 0; v < n; ++v)
-		if (restricted[2 * v] || restricted[2 * v + 1]) keep[v] = 0;
-	if (!solver.certify_with(permits_tie)) throw std::runtime_error("peta_shock alternatives: " + solver.error);
-	sol.vd_value.resize(n); sol.vd_depth.resize(n);
-	u64 finite = 0;
-	for (Index v = 0; v < n; ++v) {
-		sol.vd_value[v] = s16(-solver.values[2 * v]);
-		sol.vd_depth[v] = u16(std::min(int(depth[v]) + 1, int(BOOK_DEPTH_MAX)));
-		finite += depth[v] < BOOK_DEPTH_MAX;
-	}
+	sol.selected = std::move(out.selected);
+	sol.keep_ties = std::move(out.keep_ties);
+	sol.vd_value = std::move(out.vd_value);
+	sol.vd_depth = std::move(out.vd_depth);
 	sol.valid = true;
 	std::ostringstream r;
-	r << "{\"ok\":true,\"cmd\":\"solve\",\"restricted_positions\":" << std::count(keep.begin(), keep.end(), u8(0))
-	  << ",\"core_states\":[" << solver.core_size(0) << "," << solver.core_size(1) << "],\"propagated_edges\":" << solver.propagation_edges
-	  << ",\"local_calls\":" << solver.local_calls << ",\"local_edges\":" << solver.local_edges << ",\"finite_depth_nodes\":" << finite
-	  << ",\"saturated_nodes\":" << n - finite << ",\"graph_s\":" << t_graph - t0 << ",\"values_s\":" << t_solve - t_graph
-	  << ",\"policy_s\":" << t_depth - t_solve << ",\"ties_s\":" << seconds() - t_depth << ",\"total_s\":" << seconds() - t0
-	  << "," << memory_json() << "}";
+	r << "{\"ok\":true,\"cmd\":\"solve\",\"solver\":\"" << mode_name(g_solve_mode) << "\",\"source\":\"" << json_escape(st.source) << "\",\"restricted_positions\":" << out.restricted_positions
+	  << ",\"core_states\":[" << out.core_states[0] << "," << out.core_states[1] << "],\"propagated_edges\":" << out.propagation_edges
+	  << ",\"local_calls\":" << out.local_calls << ",\"local_edges\":" << out.local_edges << ",\"finite_depth_nodes\":" << out.finite_depth_nodes
+	  << ",\"saturated_nodes\":" << n - out.finite_depth_nodes << ",\"graph_s\":" << t_graph - t0 << ",\"values_s\":" << out.values_s
+	  << ",\"policy_s\":" << out.policy_s << ",\"ties_s\":" << out.ties_s << ",\"timings\":{";
+	for (size_t i = 0; i < out.timings.size(); ++i) r << (i ? "," : "") << "\"" << out.timings[i].first << "\":" << out.timings[i].second;
+	r << "}" << compared << ",\"total_s\":" << seconds() - t0 << "," << memory_json() << "}";
 	return r.str();
 }
 
@@ -724,7 +698,7 @@ static string cmd_write(const string& path) {
 	fclose(f);
 	std::filesystem::rename(tmp, path);
 	std::ostringstream r;
-	r << "{\"ok\":true,\"cmd\":\"write\",\"path\":\"" << json_escape(path) << "\",\"bytes\":" << index_size + st.g.size() * 6
+	r << "{\"ok\":true,\"cmd\":\"write\",\"path\":\"" << json_escape(path) << "\",\"source\":\"" << json_escape(st.source) << "\",\"bytes\":" << index_size + st.g.size() * 6
 	  << ",\"total_s\":" << seconds() - t0 << "," << memory_json() << "}";
 	return r.str();
 }
@@ -734,7 +708,9 @@ static string cmd_verify_graph() {
 	if (!st.n) throw std::runtime_error("verify-graph requires a loaded state");
 	double t0 = seconds();
 	vector<u64> off; vector<GMove> g;
+	ensure_table(st);
 	convert_all(st, off, g);
+	drop_table(st);
 	u64 bad = 0, first_bad = NONE;
 	for (u64 i = 0; i < st.n; ++i) {
 		bool same = off[i + 1] - off[i] == st.g_off[i + 1] - st.g_off[i]
@@ -751,6 +727,7 @@ static string cmd_verify_graph() {
 static string cmd_check_retro() {
 	if (!st.n) throw std::runtime_error("check-retro requires a loaded state");
 	double t0 = seconds();
+	ensure_table(st);
 	vector<u64> poff(st.n + 1, 0);
 	for (const auto& m : st.g) if (!m.leaf) ++poff[m.data + 1];
 	for (u64 i = 0; i < st.n; ++i) poff[i + 1] += poff[i];
@@ -794,6 +771,7 @@ static string cmd_check_retro() {
 	  << ",\"examples\":[";
 	for (size_t i = 0; i < examples.size(); ++i) r << (i ? "," : "") << "\"" << json_escape(examples[i]) << "\"";
 	r << "],\"total_s\":" << seconds() - t0 << "," << memory_json() << "}";
+	drop_table(st);
 	return r.str();
 }
 
@@ -826,7 +804,15 @@ int main() {
 			if (cmd == "threads") { g_threads = std::max(1, std::stoi(arg)); out = "{\"ok\":true,\"cmd\":\"threads\",\"threads\":" + std::to_string(g_threads) + "}"; }
 			else if (cmd == "load") out = cmd_load(arg);
 			else if (cmd == "apply") out = cmd_apply(arg);
-			else if (cmd == "solve") out = cmd_solve();
+			else if (cmd == "solve") out = cmd_solve(false);
+			else if (cmd == "solve-compare") out = cmd_solve(true);
+			else if (cmd == "solver") {
+				if (arg == "ref") g_solve_mode = SolveMode::Ref;
+				else if (arg == "safe") g_solve_mode = SolveMode::Safe;
+				else if (arg == "fast") g_solve_mode = SolveMode::Fast;
+				else throw std::runtime_error("solver must be ref, safe or fast");
+				out = string("{\"ok\":true,\"cmd\":\"solver\",\"solver\":\"") + mode_name(g_solve_mode) + "\"}";
+			}
 			else if (cmd == "write") out = cmd_write(arg);
 			else if (cmd == "verify-graph") out = cmd_verify_graph();
 			else if (cmd == "check-retro") out = cmd_check_retro();
