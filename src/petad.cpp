@@ -6,7 +6,7 @@
 //
 // コマンド(stdinに1行1コマンド、結果は1行JSON):
 //   threads N | load PATH | apply PATH | solve | write PATH | verify-graph | check-retro | stats | quit
-//   solver ref|safe|fast(solve の方式。既定は ref) | solve-compare(ref とも解いて一致を確かめる)
+//   solver ref|safe|fast|checked(solve の方式。既定はビルド時に決める) | solve-compare(ref とも解いて一致を確かめる)
 
 #include "types.h"
 #include "position.h"
@@ -14,9 +14,11 @@
 #include "misc.h"
 #include "book/peta_shock_solver.h"
 #include "solve_pipeline.h"
-#ifdef PETAD_FAST_SOLVER
-#include PETAD_FAST_SOLVER
+// 高速版 solver。既定は src/petad_fast_solver.h。試験では PETAD_FAST_SOLVER で別の候補に差し替えられる。
+#ifndef PETAD_FAST_SOLVER
+#define PETAD_FAST_SOLVER "petad_fast_solver.h"
 #endif
+#include PETAD_FAST_SOLVER
 
 #include <windows.h>
 #include <psapi.h>
@@ -570,24 +572,26 @@ static petad::GraphData graph_data(const State& s) {
 	return petad::GraphData{s.n, s.g_off.data(), s.g.data(), s.checked.data()};
 }
 
-// solve の方式。GUI は指定しないので、本番は ref のまま。
-//   ref : 2026-11-04 版と同じ手順(upstream の solver を改変せずに使う)
-//   safe: ref から、必ず通る certify を1回省いたもの(docs/analysis/fable-r2-synthesis.md §2.5 案1)
-//   fast: 高速版 solver(PETAD_FAST_SOLVER を定義してビルドした場合だけ)
-enum class SolveMode { Ref, Safe, Fast };
-static SolveMode g_solve_mode = SolveMode::Ref;
-static const char* mode_name(SolveMode m) { return m == SolveMode::Ref ? "ref" : m == SolveMode::Safe ? "safe" : "fast"; }
+// solve の方式。GUI は指定しないので、本番はビルド時の既定(PETAD_DEFAULT_SOLVER。無指定なら Ref)で解く。
+//   ref    : 2026-11-04 版と同じ手順(upstream の solver を改変せずに使う)
+//   safe   : ref から、必ず通る certify を1回省いたもの(docs/analysis/fable-r2-synthesis.md §2.5 案1)
+//   fast   : 高速版 solver(src/petad_fast_solver.h)
+//   checked: ref で解いて、書き出しには ref の結果を使う。そのあと fast でも解き、一致したかを応答の fast_check に載せる。
+//            食い違っても失敗にはしない(本番データで高速版を見張るためのもの。時間は ref に fast の分が足される)。
+enum class SolveMode { Ref, Safe, Fast, Checked };
+#ifndef PETAD_DEFAULT_SOLVER
+#define PETAD_DEFAULT_SOLVER Ref
+#endif
+static SolveMode g_solve_mode = SolveMode::PETAD_DEFAULT_SOLVER;
+static const char* mode_name(SolveMode m) {
+	return m == SolveMode::Ref ? "ref" : m == SolveMode::Safe ? "safe" : m == SolveMode::Fast ? "fast" : "checked";
+}
 
 static void run_solve(SolveMode mode, const petad::PetaGraph& graph, petad::SolveOutput& out) {
 	switch (mode) {
-	case SolveMode::Ref: petad::solve_reference<Book::PetaRetrograde::Solver>(graph, out); return;
+	case SolveMode::Ref: case SolveMode::Checked: petad::solve_reference<Book::PetaRetrograde::Solver>(graph, out); return;
 	case SolveMode::Safe: petad::solve_safe<Book::PetaRetrograde::Solver>(graph, out); return;
-	case SolveMode::Fast:
-#ifdef PETAD_FAST_SOLVER
-		petad_fast::solve(graph, out); return;
-#else
-		throw std::runtime_error("this build has no fast solver");
-#endif
+	case SolveMode::Fast: petad_fast::solve(graph, out); return;
 	}
 }
 
@@ -604,7 +608,18 @@ static string cmd_solve(bool compare) {
 	try { run_solve(g_solve_mode, graph, out); }
 	catch (const std::exception& e) { if (!compare) throw; error = e.what(); }
 	string compared;
-	if (compare && g_solve_mode != SolveMode::Ref) {
+	if (g_solve_mode == SolveMode::Checked && error.empty()) {
+		// ref の結果(out)を残したまま fast で解く。ピークは ref 単独のときを超えない(fast の作業量は ref より小さい)。
+		double tc = seconds();
+		petad::SolveOutput fast;
+		string fast_error, diff;
+		try { petad_fast::solve(graph, fast); }
+		catch (const std::exception& e) { fast_error = e.what(); }
+		if (!fast_error.empty()) diff = "fast failed: " + fast_error;
+		else diff = petad::compare_outputs(out, fast);
+		compared = ",\"fast_check\":{\"identical\":" + string(diff.empty() ? "true" : "false") + ",\"total_s\":" + std::to_string(seconds() - tc)
+			+ (diff.empty() ? string() : ",\"diff\":\"" + json_escape(diff) + "\"") + "}";
+	} else if (compare && g_solve_mode != SolveMode::Ref) {
 		double tc = seconds();
 		petad::SolveOutput ref;
 		string ref_error;
@@ -790,7 +805,7 @@ int main() {
 	Position::init();
 	std::ios::sync_with_stdio(false);
 	string line;
-	std::cout << "{\"ok\":true,\"cmd\":\"ready\"}" << std::endl;
+	std::cout << "{\"ok\":true,\"cmd\":\"ready\",\"solver\":\"" << mode_name(g_solve_mode) << "\"}" << std::endl;
 	while (std::getline(std::cin, line)) {
 		if (!line.empty() && line.back() == '\r') line.pop_back();
 		std::istringstream is(line);
@@ -810,6 +825,7 @@ int main() {
 				if (arg == "ref") g_solve_mode = SolveMode::Ref;
 				else if (arg == "safe") g_solve_mode = SolveMode::Safe;
 				else if (arg == "fast") g_solve_mode = SolveMode::Fast;
+				else if (arg == "checked") g_solve_mode = SolveMode::Checked;
 				else throw std::runtime_error("solver must be ref, safe or fast");
 				out = string("{\"ok\":true,\"cmd\":\"solver\",\"solver\":\"") + mode_name(g_solve_mode) + "\"}";
 			}

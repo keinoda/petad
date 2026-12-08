@@ -23,3 +23,9 @@
 
 oracle との全量一致の記録は 2026-10-27 のもの（docs/reports/petad-tests-20261027.md）しかない。
 11-04 の petad.cpp・petad.exe で一致を確かめた記録は見つかっていない。
+
+## 後から加えたもの
+
+| リポジトリ内 | 出どころ |
+|---|---|
+| src/petad_fast_solver.h | Fable 5.2 の3回目（2026-12-08）の候補 r3-bold-2 をそのまま（`solver/fast/candidates/r3-bold-2.h` と同じ）。選定の根拠は docs/fast-solver.md |

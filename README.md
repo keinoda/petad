@@ -8,9 +8,13 @@ petad（常駐する差分ペタショック化）の開発用リポジトリ。
 
 | フォルダ | 中身 |
 |---|---|
-| src/ | petad 本体 |
+| src/ | petad 本体。`solve_pipeline.h`（reference の solve 手順）、`petad_fast_solver.h`（高速版 solver） |
 | solver/upstream/ | 本家 solver ヘッダーの写し（`upstream.lock` の SHA と一致させる） |
+| test/ | 突き合わせ試験 `solver_diff`、合成ベンチ `solver_bench`（X3 の MSVC でビルド: `testuild_msvc.cmd`） |
+| scripts/ | SHOGI での全量検証（`validate_on_shogi.cmd`） |
 | tools/ | 差分入力の生成・負荷試験 |
-| docs/ | 設計・レビュー・検証記録・分析 |
+| docs/ | 設計・レビュー・検証記録・分析。高速版は `docs/fast-solver.md` |
+
+ビルド（SHOGI の MSYS2）: `DEFAULT_SOLVER=Ref|Fast|Checked ./build_dev.sh OUT.exe`。GUI は solve の方式を指定しないので、本番はこの既定で解く。
 
 出どころは `PROVENANCE.md`。
