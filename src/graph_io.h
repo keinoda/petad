@@ -49,7 +49,9 @@ inline uint64_t graph_dump_bytes(const GraphData& d) {
 }
 
 // path へ書く（途中までは path + ".tmp"。path が既にあれば失敗）。失敗したら例外。
-inline void write_graph_dump(const std::string& path, const GraphData& d, uint64_t fingerprint) {
+// deadline が 0 より大きければ、os::monotonic_seconds() がその時刻を過ぎた時点で書くのをやめて失敗にする（作りかけは消す）。
+// 診断用のファイルなので、ディスクへの同期（数 GB で長く掛かることがある）は待たない。
+inline void write_graph_dump(const std::string& path, const GraphData& d, uint64_t fingerprint, double deadline = 0) {
 	const std::string tmp = path + ".tmp";
 	FILE* f = os::open_file(tmp, "wb");
 	if (!f) throw std::runtime_error("cannot create " + tmp);
@@ -57,22 +59,25 @@ inline void write_graph_dump(const std::string& path, const GraphData& d, uint64
 	GraphDumpHeader h{};
 	std::memcpy(h.magic, GRAPH_DUMP_MAGIC, 8);
 	h.version = 1; h.header_bytes = sizeof(h); h.n = d.n; h.edges = edges; h.fingerprint = fingerprint;
+	bool out_of_time = false;
 	auto put = [&](const void* p, uint64_t bytes) {
 		const uint8_t* q = static_cast<const uint8_t*>(p);
 		while (bytes) {
-			const size_t step = size_t(bytes < (uint64_t(64) << 20) ? bytes : (uint64_t(64) << 20));
+			if (deadline > 0 && os::monotonic_seconds() > deadline) { out_of_time = true; return false; }
+			const size_t step = size_t(bytes < (uint64_t(8) << 20) ? bytes : (uint64_t(8) << 20));
 			if (std::fwrite(q, 1, step, f) != step) return false;
 			q += step; bytes -= step;
 		}
 		return true;
 	};
 	const bool ok = put(&h, sizeof(h)) && put(d.g_off, (d.n + 1) * sizeof(uint64_t)) && put(d.g, edges * sizeof(GMove)) && put(d.checked, d.n)
-		&& os::flush_to_disk(f);
+		&& std::fflush(f) == 0;
 	const bool closed = std::fclose(f) == 0;
 	std::string error;
 	if (!ok || !closed || !os::rename_noreplace(tmp, path, error)) {
 		std::remove(tmp.c_str());
-		throw std::runtime_error("graph dump failed: " + (error.empty() ? std::string("write error") : error));
+		throw std::runtime_error(out_of_time ? std::string("graph dump stopped: no time left in the solve budget")
+			: "graph dump failed: " + (error.empty() ? std::string("write error") : error));
 	}
 }
 

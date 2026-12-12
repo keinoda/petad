@@ -44,6 +44,7 @@ FAULTS = [
     ("hang", "timeout"), ("spin", "timeout"),
     ("alloc", "out_of_memory"),
     ("spawn_fail", "setup_failed"),
+    ("limit_fail", "setup_failed"),   # メモリ上限（Job / rlimit）を掛けられない → 子を動かさない
 ]
 
 
@@ -84,6 +85,9 @@ class Ctx:
             self.base_env = {"HOME": os.environ.get("HOME", "/root"), "PATH": "/usr/bin:/bin", "WINEDEBUG": "-all",
                              "WINEPREFIX": a.wineprefix or str(self.work / "wineprefix")}
             self.linux_native = False
+            # wine は Job の設定の読み戻しに 0 を返すので、petad は「上限を確かめられない」として子を動かさない（それが正しい動作で、
+            # commands の試験で確かめる）。ほかの試験で Windows 用の経路を通すために、試験用の設定で読み戻しだけを省く。
+            self.env = {"PETAD_ENABLE_TEST_HOOKS": "1", "PETAD_TEST_TRUST_JOB": "1"}
         else:
             raise SystemExit(2)
         self.quick = a.quick or self.sanitizer or not self.linux_native
@@ -191,6 +195,14 @@ class Ctx:
 
     def expect_identical(self, r, tag):
         fc = r.get("fast_check") or {}
+        w = fc.get("worker") or {}
+        # 子は囲いに入ってから動く。メモリ上限を頼んだ場合は、掛かったことを確かめてから動く（wine では確かめられないので false のまま）。
+        limited = bool(fc.get("memory_limit")) and self.linux_native
+        self.check(w.get("started") is True and w.get("contained") is True and w.get("memory_limited") is limited,
+                   f"{tag}: the fast worker ran inside its containment (memory limit confirmed: {limited})", json.dumps(w))
+        self.check(fc.get("skip_reason") is None and fc.get("budget_limited") is False and fc.get("timeout_s") == fc.get("timeout_wanted_s")
+                   and isinstance(fc.get("elapsed_before_check_s"), (int, float)) and fc.get("budget_s") is not None,
+                   f"{tag}: the check was not shortened or skipped for the solve time budget", json.dumps({k: fc.get(k) for k in ("skip_reason", "budget_limited", "timeout_s", "timeout_wanted_s", "budget_s")}))
         return self.check(fc.get("identical") is True and fc.get("status") == "identical" and fc.get("verified") is True
                           and fc.get("compared_positions") == r.get("positions") and fc.get("mismatched_positions") == 0
                           and fc.get("size_mismatch") is False and (fc.get("ledger") or {}).get("ok") is True,
@@ -342,6 +354,14 @@ def t_faults(c):
             c.check(fc.get("verified") is (expected in ("identical", "mismatch")), f"fault {fault}: verified flag")
             if expected == "timeout":
                 c.check(time.time() - t < 60, f"fault {fault}: the worker was stopped by the timeout", f"{time.time() - t:.1f}s")
+            w = fc.get("worker") or {}
+            if fault in ("limit_fail", "spawn_fail"):
+                c.check(w.get("started") is False and w.get("contained") is False and w.get("memory_limited") is False and w.get("wall_s", 1) < 5,
+                        f"fault {fault}: the worker never ran", json.dumps(w))
+            else:
+                c.check(w.get("started") is True and w.get("contained") is True, f"fault {fault}: the worker ran inside its containment", json.dumps(w))
+            if fault == "limit_fail":
+                c.check("not started" in fc.get("diff", "") or "before it ran" in fc.get("diff", ""), "fault limit_fail: the response says the worker was not started", fc.get("diff"))
             if expected == "mismatch":
                 c.check(fc.get("mismatched_positions", 0) > 0 or fc.get("size_mismatch") is True, f"fault {fault}: mismatch counts are reported", json.dumps(fc)[:300])
             if fault == "mismatch_one":
@@ -375,7 +395,7 @@ def t_faults(c):
             counted[x["fast"]["status"]] = counted.get(x["fast"]["status"], 0) + 1
         c.check(len(lines) == i + 1 and cum["generations"] == i + 1 and cum["mismatch"] == counted.get("mismatch", 0) and cum["crash"] == counted.get("crash", 0)
                 and cum["timeout"] == counted.get("timeout", 0) and cum["fast_error"] == counted.get("fast_error", 0)
-                and cum["out_of_memory"] == counted.get("out_of_memory", 0) and cum["setup_failed"] == counted.get("setup_failed", 0) == 1
+                and cum["out_of_memory"] == counted.get("out_of_memory", 0) and cum["setup_failed"] == counted.get("setup_failed", 0) == 2
                 and cum["consecutive_identical"] == 1,
                 "ledger: one line per solve and cumulative anomaly counters equal the lines", json.dumps(cum))
         # 書き出したグラフを解き直すと、本物の高速版は ref と一致する（故障は注入したものだから）。
@@ -778,6 +798,82 @@ def t_breaker(c):
                 "skipped generations are counted separately and not as verified", cum)
 
 
+def t_budget(c):
+    """solve 全体の時間枠（GUI は1命令を 1,800 秒までしか待たない）: ref の後の残り時間で高速版を打ち切る・残っていなければ検査しない。"""
+    snaps = c.gen(f"mem-{c.positions}", positions=c.positions, generations=2, add=300, delete=300, modify=300, depth=1, cycles=10, seed=21)
+    env = {"PETAD_ENABLE_TEST_HOOKS": "1", "PETAD_FAST_BREAKER": "2", "PETAD_MAX_GRAPH_DUMPS": "5", "PETAD_TEST_BUDGET_RESERVE_S": "2", "PETAD_TEST_MIN_CHECK_S": "1"}
+    step = [0]
+
+    def solve(d, tag, **expect):
+        step[0] += 1
+        snap = snaps[step[0] % 2]
+        d.ok(f"apply {snap}")
+        t = time.time()
+        r = c.solve_write(d, snap, tag, identical=False)
+        fc = r.get("fast_check") or {}
+        fc["_wall"] = time.time() - t
+        for k, v in expect.items():
+            c.check(fc.get(k) == v, f"{tag}: {k} is {v!r}", json.dumps({x: fc.get(x) for x in ("status", "skip_reason", "budget_limited", "timeout_s", "timeout_wanted_s", "budget_s", "diff")}))
+        c.check(fc.get("identical") is (fc.get("status") == "identical") and fc.get("verified") is (fc.get("status") in ("identical", "mismatch")), f"{tag}: identical / verified flags follow the status")
+        return fc
+    with c.session("budget", env=env, noisy=True) as d:
+        d.ok(f"load {snaps[0]}")
+        cfg = d.ok("config")
+        c.check(cfg.get("solve_budget_s") == 1500 and cfg.get("solve_budget_reserve_s") == 2 and cfg.get("min_check_s") == 1, "config shows the budget settings", cfg)
+        fc = solve(d, "default budget", status="identical", budget_limited=False, skip_reason=None, budget_s=1500)
+        c.check(fc.get("timeout_s") == fc.get("timeout_wanted_s") == 180, "default budget: the automatic timeout (180 s minimum) is used unchanged", fc.get("timeout_s"))
+        # 残り時間で打ち切る: ref までに掛かる時間（e0）の後に 5 秒ほど残る時間枠にする（余裕は試験用に 2 秒）。制限時間は自動（180 秒）のまま。
+        e0 = fc.get("elapsed_before_check_s") or 0
+        small = round(2 * e0 + 8, 1)
+        d.ok("test-fast-fault hang")
+        d.ok(f"solve-budget {small}")
+        fc = solve(d, "hang within a small budget", status="timeout", budget_limited=True, skip_reason=None, budget_s=small)
+        c.check(isinstance(fc.get("timeout_s"), (int, float)) and 1 <= fc["timeout_s"] <= small - 2 and fc.get("timeout_wanted_s") == 180, "small budget: the timeout was cut to the time left", (fc.get("timeout_s"), fc.get("timeout_wanted_s"), small))
+        c.check(fc["_wall"] < small + 4 + e0, "small budget: solve + write answered within the budget (plus the write)", f"{fc['_wall']:.1f}s of {small}")
+        c.check(fc.get("graph_dump") is None and "not enough time left" in fc.get("notes", ""), "small budget: the reproduction dump is skipped when no time is left", (fc.get("graph_dump"), fc.get("notes")))
+        # 時間が残っていない: 検査をしない（子を起動しない）。子の異常には数えない。
+        d.ok("solve-budget 2.5")
+        before = fc.get("consecutive_failures")
+        fc = solve(d, "no time left", status="skipped", skip_reason="time_budget", budget_limited=False)
+        c.check((fc.get("worker") or {}).get("started") is False and fc["_wall"] < 5 and fc.get("consecutive_failures") == before and fc.get("breaker_open") is False,
+                "no time left: the worker is not started, and this is not counted as a worker failure", json.dumps(fc)[:300])
+        # 枠なし（0）: 指定した制限時間だけで打ち切る。再現用のグラフも書く。
+        d.ok("solve-budget 0")
+        d.ok("fast-timeout 3")
+        fc = solve(d, "no budget", status="timeout", budget_limited=False, budget_s=0)
+        c.check(fc.get("timeout_s") == 3 and bool(fc.get("graph_dump")), "no budget: the configured timeout is used and the graph is dumped", (fc.get("timeout_s"), fc.get("graph_dump"), fc.get("notes")))
+        c.check(fc.get("breaker_open") is True, "two worker timeouts opened the breaker (the budget skip in between did not reset or count)", fc.get("consecutive_failures"))
+        d.ok("fast-check reset")
+        # 制限時間のほうが短ければ、時間枠は関係しない。
+        d.ok("solve-budget 60")
+        fc = solve(d, "timeout shorter than the budget", status="timeout", budget_limited=False, budget_s=60)
+        c.check(fc.get("timeout_s") == 3, "timeout shorter than the budget: unchanged", fc.get("timeout_s"))
+        # 元に戻すと、普通に一致する。
+        d.ok("fast-check reset")
+        d.ok("test-fast-fault none")
+        d.ok("fast-timeout 0")
+        d.ok("solve-budget default")
+        solve(d, "back to default", status="identical", budget_limited=False, skip_reason=None, budget_s=1500)
+        lines = c.ledger_lines(d)
+        c.check([x["fast"]["status"] for x in lines] == ["identical", "timeout", "skipped", "timeout", "timeout", "identical"]
+                and lines[1]["fast"].get("budget_limited") is True and lines[2]["fast"].get("skip_reason") == "time_budget"
+                and all("elapsed_before_check_s" in x["fast"] and "budget_s" in x["fast"] for x in lines), "ledger records the budget decisions", [x["fast"]["status"] for x in lines])
+    # 既定の余裕（60 秒）と最小の検査時間（30 秒）での打ち切り。試験用の短縮を使わない。
+    with c.session("budget-real", env={"PETAD_ENABLE_TEST_HOOKS": "1", "PETAD_MAX_GRAPH_DUMPS": "0", **({"PETAD_TEST_TRUST_JOB": "1"} if not c.linux_native else {})}, noisy=True) as d:
+        d.ok(f"load {snaps[0]}")
+        d.ok("test-fast-fault hang")
+        d.ok("solve-budget 95")
+        t = time.time()
+        r = c.solve_write(d, snaps[0], "hang with the real reserve", identical=False)
+        fc = r.get("fast_check") or {}
+        c.check(fc.get("status") == "timeout" and fc.get("budget_limited") is True and 30 <= fc.get("timeout_s", 0) <= 35 and fc.get("budget_reserve_s") == 60 and time.time() - t < 95,
+                "budget 95 s with the real 60 s reserve: the hanging worker is stopped after about 35 s", json.dumps({k: fc.get(k) for k in ("status", "budget_limited", "timeout_s", "budget_reserve_s")}))
+        d.ok("solve-budget 80")
+        r = c.solve_write(d, snaps[0], "less than the minimum check time left", identical=False)
+        fc = r.get("fast_check") or {}
+        c.check(fc.get("status") == "skipped" and fc.get("skip_reason") == "time_budget", "budget 80 s: under 30 s would be left for the check, so it is skipped", json.dumps(fc)[:300])
+
+
 def t_ledger(c):
     """記録の引き継ぎ（再起動をまたぐ累積）、ラベルごとの分離、途中で切れた行の扱い。"""
     snaps = c.gen(f"mem-{c.positions}", positions=c.positions, generations=2, add=300, delete=300, modify=300, depth=1, cycles=10, seed=21)
@@ -799,6 +895,17 @@ def t_ledger(c):
     fc, cfg = run("book1", 2)
     c.check(fc["cumulative"]["generations"] == 5 and fc["cumulative"]["consecutive_identical"] == 5 and fc["session"]["generations"] == 2, "second run resumes the cumulative counters", fc["cumulative"])
     c.check("resumed" in cfg.get("note", ""), "config reports that the counters were resumed", cfg)
+    # 本物の記録の行が、集計スクリプトの厳しい形式の検査を通ること（通らなければ、本番で永久に eligible にならない）。
+    script = Path(__file__).resolve().parents[2] / "scripts" / "fast_migration_report.py"
+    r = subprocess.run([sys.executable, str(script), str(led), "--json", "--require-labels", "book1", "--min-generations", "2", "--min-days", "0"]
+                       + (["--max-fast-memory-gb", "64"] if c.linux_native else []), capture_output=True, timeout=120)
+    try:
+        b = [x for x in json.loads(r.stdout.decode())["groups"] if x["label"] == "book1"][0]
+        c.check(r.returncode == 0 and b["eligible"] is True and b["consecutive_identical"] == 5 and b["identical_but_incomplete"] == 0 and b["unparsable_lines"] == 0
+                and b["missing_sequence_numbers"] == 0 and b["daemon_sessions"] == 2,
+                "fast_migration_report.py accepts real ledger lines (two daemon runs, five identical generations) once the thresholds are lowered", b.get("reasons"))
+    except (ValueError, KeyError, IndexError) as e:
+        c.check(False, "fast_migration_report.py output for a clean real ledger", f"{e}: {r.stdout[-300:]} {r.stderr[-300:]}")
     fc, cfg = run("book2", 1)
     c.check(fc["cumulative"]["generations"] == 1, "another label starts its own count", fc["cumulative"])
     c.check((led / "ledger-book1.jsonl").exists() and (led / "ledger-book2.jsonl").exists(), "one ledger file per label")
@@ -882,8 +989,8 @@ def t_two_daemons(c):
 def t_commands(c):
     """おかしな命令で止まらない。応答は必ず1行の JSON。"""
     snap = c.gen(f"base-{c.positions}-d1", positions=c.positions, depth=1, cycles=30, seed=12)[0]
-    with c.session("commands") as d:
-        for cmd in ("bogus", "threads", "threads abc", "threads 99999999999999999999", "solver", "solver turbo", "load", "load " + "x" * 5000, "apply", "write",
+    with c.session("commands", env={"PETAD_ENABLE_TEST_HOOKS": "0", "PETAD_TEST_TRUST_JOB": "1", "PETAD_TEST_BUDGET_RESERVE_S": "1"}) as d:
+        for cmd in ("solve-budget", "solve-budget -5", "solve-budget soon", "bogus", "threads", "threads abc", "threads 99999999999999999999", "solver", "solver turbo", "load", "load " + "x" * 5000, "apply", "write",
                     "fast-timeout", "fast-timeout -1", "fast-timeout abc", "fast-check", "test-fast-fault crash", "test-ref-fault on", "verify-graph", "check-retro",
                     'load "quoted\\path\tname".ybb', "load \x01\x02ctrl.ybb", "solve extra args"):
             r = d.cmd(cmd)
@@ -897,11 +1004,29 @@ def t_commands(c):
         c.check(r.get("ok") is True and r.get("cmd") == "stats", "blank lines are ignored and CRLF is accepted", r)
         cfg = d.ok("config")
         c.check(cfg.get("test_hooks") is False and cfg.get("solver") == "checked" and cfg["build"].get("version"), "config: test hooks are off by default", cfg)
+        c.check(cfg.get("test_trust_job") is False and cfg.get("solve_budget_reserve_s") == 60 and cfg.get("min_check_s") == 30,
+                "config: the test-only settings (skip the job read-back, shorter budget reserve) are ignored without test hooks", cfg)
+        # sanitizer つきのビルドでは、試験の側が子のメモリ上限を切っている（RLIMIT_AS が影メモリと両立しない）。
+        c.check(cfg.get("solve_budget_s") == 1500 and cfg.get("fast_memory_limit") == (0 if c.sanitizer else "auto"),
+                "config: default solve budget is 1500 s (below the GUI's 1800 s) and the memory limit is automatic", cfg)
+        c.check(d.ok("solve-budget 900").get("solve_budget_s") == 900 and d.ok("config").get("solve_budget_s") == 900 and d.ok("solve-budget default").get("solve_budget_s") == 1500,
+                "solve-budget sets and restores the budget")
         v = d.ok("version")["build"]
         c.check(all(v.get(k) for k in ("version", "git", "source_sha256", "fast_solver", "upstream", "compiler", "platform", "default_solver")), "version reports the build identification", v)
         c.note("build", v)
         d.ok(f"load {snap}")
-        c.solve_write(d, snap, "after bad commands")
+        if c.linux_native:
+            c.solve_write(d, snap, "after bad commands")
+        else:
+            # wine は Job の設定を読み戻せない。上限が掛かったことを確かめられないので、petad は子を動かさない（ref の結果で続行する）。
+            seen = []
+            for i in range(3):
+                r = c.solve_write(d, snap, f"limits cannot be confirmed {i}", identical=False)
+                fc = r.get("fast_check") or {}
+                seen.append((fc.get("status"), (fc.get("worker") or {}).get("started"), fc.get("identical"), fc.get("verified")))
+            c.check(seen == [("setup_failed", False, False, False), ("setup_failed", False, False, False), ("skipped", False, False, False)],
+                    "where the memory limit cannot be confirmed (wine), the fast worker is never started and the check pauses after two failures", seen)
+            c.check("did not keep the requested" in (r.get("fast_check") or {}).get("diff", "") or (r.get("fast_check") or {}).get("status") == "skipped", "the reason is reported")
     if c.linux_native:
         env = {**os.environ, **c.env}
         p = subprocess.run([str(c.petad), "--version"], capture_output=True, timeout=60, env=env)
@@ -954,59 +1079,165 @@ def t_protocol(c):
 
 
 def t_report(c):
-    """集計スクリプト（Fast 移行の判定）: 実績が足りれば eligible、異常が1件でも・検査を休んだ世代が挟まれば不適格。"""
+    """集計スクリプト（Fast 移行の判定）: 実績が足りれば eligible。異常・未検証の世代・読めない行・欠けた測定値・決められない label は不適格。"""
     script = Path(__file__).resolve().parents[2] / "scripts" / "fast_migration_report.py"
     import datetime
     start = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    now = "2026-02-01T00:00:00Z"   # 320 世代（2時間おき）の最後の行は 01-27。そこから 5 日後
 
-    def line(i, status="identical", label="1", fast="aaaa", positions=1000):
+    def line(i, status="identical", label="1", fast="aaaa", positions=1000, seq=None, pid=None, source=None, peak=1 << 30, edit=None):
         t = (start + datetime.timedelta(hours=2 * i)).strftime("%Y-%m-%dT%H:%M:%SZ")
         ok = status == "identical"
-        return json.dumps({"schema": 1, "time_utc": t, "label": label, "fast_solver": fast, "daemon": {"pid": 1, "started_utc": "x", "seq": i},
-                           "build": {"version": "v", "git": "g", "git_state": "clean"},
-                           "snapshot": {"positions": positions, "edges": 3 * positions, "graph_fingerprint": f"{label}-{i:08x}", "file_fingerprint": f"f{i:08x}"},
-                           "ref": {"ok": True, "solve_s": 10.0},
-                           "fast": {"status": status, "identical": ok, "verified": status in ("identical", "mismatch"), "total_s": 3.0, "compared_positions": positions if ok else 0,
-                                    "mismatched_positions": 0, "size_mismatch": False, "worker": {"solve_s": 2.0, "peak_memory": 1 << 30}},
-                           "memory": {"peak_commit": 5 << 30}, "cumulative": {}})
+        x = {"schema": 1, "time_utc": t, "label": label, "fast_solver": fast,
+             "daemon": {"pid": (int(label) if label.isdigit() else 1) if pid is None else pid, "started_utc": "2026-01-01T00:00:00Z", "seq": (i + 1) if seq is None else seq},
+             "build": {"version": "v", "git": "g", "git_state": "clean"},
+             "snapshot": {"source": source or f"C:/book_{label}/backup/s{i}.ybb", "positions": positions, "edges": 3 * positions,
+                          "graph_fingerprint": f"{label}-{i:08x}", "file_fingerprint": f"f{i:08x}"},
+             "ref": {"ok": True, "solve_s": 10.0, "output_fingerprint": f"o{i:08x}"},
+             "fast": {"status": status, "identical": ok, "verified": status in ("identical", "mismatch"), "total_s": 3.0, "compared_positions": positions if ok else 0,
+                      "mismatched_positions": 0, "size_mismatch": False, "output_fingerprint": f"o{i:08x}" if ok else None,
+                      "worker": {"solve_s": 2.0, "peak_memory": peak}},
+             "memory": {"peak_commit": 5 << 30}, "cumulative": {}}
+        if edit:
+            edit(x)
+        return json.dumps(x)
 
-    def run(name, files, *args):
+    def run(name, files, *args, code_only=False):
         d = c.run / "report" / name
         d.mkdir(parents=True)
         for label, lines in files.items():
             (d / f"ledger-{label}.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
-        r = subprocess.run([sys.executable, str(script), str(d), "--json"] + list(args), capture_output=True, timeout=120)
+        r = subprocess.run([sys.executable, str(script), str(d), "--json", "--now", now] + list(args), capture_output=True, timeout=120)
         return r.returncode, json.loads(r.stdout.decode())
-    good = {x: [line(i, label=x) for i in range(320)] for x in ("1", "2", "3")}
-    code, j = run("good", good, "--require-labels", "1,2,3")
+
+    def group(j, label):
+        return [x for x in j["groups"] if x["label"] == label and x.get("current")][0]
+    req = ("--require-labels", "1,2,3")
+    good = {x: [line(i, label=x, pid=int(x)) for i in range(320)] for x in ("1", "2", "3")}
+    code, j = run("good", good, *req)
     c.check(code == 0 and j["overall_eligible"] is True and all(g["eligible"] and g["consecutive_identical_unique_graphs"] == 320 and g["verified_positions"] == 320000
                                                                 and g["speedup_median"] == 5.0 for g in j["groups"]), "320 identical generations over 26 days for all three labels: eligible", j["groups"][0])
-    code, j = run("missing_label", {"1": good["1"], "2": good["2"]}, "--require-labels", "1,2,3")
+    code, j = run("missing_label", {"1": good["1"], "2": good["2"]}, *req)
     c.check(code == 1 and j["overall_eligible"] is False and j["missing_labels"] == ["3"], "a required label without a ledger: not eligible")
     for status in ("mismatch", "crash", "timeout", "fast_error", "out_of_memory"):
         bad = dict(good)
-        bad["2"] = [line(0, status, "2")] + [line(i, label="2") for i in range(1, 400)]
-        code, j = run("old_" + status, bad, "--require-labels", "1,2,3")
-        g = [x for x in j["groups"] if x["label"] == "2"][0]
+        bad["2"] = [line(0, status, "2", pid=2)] + [line(i, label="2", pid=2) for i in range(1, 400)]
+        code, j = run("old_" + status, bad, *req, "--now", "2026-02-05T00:00:00Z")
+        g = group(j, "2")
         c.check(code == 1 and g["eligible"] is False and g[status] == 1 and g["consecutive_identical"] == 399, f"one {status} long ago still disqualifies that fast solver", g["reasons"])
     for status in ("skipped", "setup_failed", "ref_failed"):
         bad = dict(good)
-        bad["3"] = [line(i, label="3") for i in range(300)] + [line(300, status, "3")] + [line(i, label="3") for i in range(301, 400)]
-        code, j = run("gap_" + status, bad, "--require-labels", "1,2,3")
-        g = [x for x in j["groups"] if x["label"] == "3"][0]
+        bad["3"] = [line(i, label="3", pid=3) for i in range(300)] + [line(300, status, "3", pid=3)] + [line(i, label="3", pid=3) for i in range(301, 400)]
+        code, j = run("gap_" + status, bad, *req, "--now", "2026-02-05T00:00:00Z")
+        g = group(j, "3")
         c.check(code == 1 and g["eligible"] is False and g["consecutive_identical"] == 99, f"an unverified generation ({status}) resets the consecutive count", g["reasons"])
-    code, j = run("short_period", {"1": [line(i // 100, label="1").replace('"graph_fingerprint": "1-', f'"graph_fingerprint": "{i}-') for i in range(400)]})
+    code, j = run("short_period", {"1": [line(i // 100, label="1", seq=i + 1, edit=lambda x, i=i: x["snapshot"].update(graph_fingerprint=f"g{i}")) for i in range(400)]})
     c.check(code == 1 and "日" in " ".join(j["groups"][0]["reasons"]), "400 generations within a few hours: the period criterion fails", j["groups"][0]["reasons"])
-    code, j = run("repeats", {"1": [line(i, label="1").replace(f"1-{i:08x}", "same") for i in range(400)]})
+    code, j = run("repeats", {"1": [line(i, label="1", edit=lambda x: x["snapshot"].update(graph_fingerprint="same")) for i in range(400)]}, "--now", "2026-02-05T00:00:00Z")
     c.check(code == 1 and j["groups"][0]["consecutive_identical_unique_graphs"] == 1, "re-solving the same graph does not count as new evidence", j["groups"][0]["reasons"])
-    code, j = run("new_fast", {"1": good["1"] + [line(321 + i, label="1", fast="bbbb") for i in range(5)]})
+    code, j = run("new_fast", {"1": good["1"] + [line(321 + i, label="1", fast="bbbb", pid=9, seq=i + 1) for i in range(5)]})
     cur = [g for g in j["groups"] if g["current"]]
     c.check(code == 1 and len(cur) == 1 and cur[0]["fast_solver"] == "bbbb" and cur[0]["generations"] == 5, "a new fast solver build starts from zero (the old record does not carry over)", cur)
-    code, j = run("incomplete", {"1": [line(i, label="1") for i in range(319)] + [line(319, label="1").replace('"compared_positions": 1000', '"compared_positions": 999')]})
+    code, j = run("incomplete", {"1": [line(i, label="1") for i in range(319)] + [line(319, label="1", edit=lambda x: x["fast"].update(compared_positions=999))]})
     c.check(code == 1 and j["groups"][0]["identical_but_incomplete"] == 1, "an identical line that did not compare every position disqualifies", j["groups"][0]["reasons"])
 
+    # ---- ここからは「分からないものを合格にしない」ことの試験。
+    one = {"1": good["1"]}
+    code, j = run("one_good", one, "--require-labels", "1")
+    c.check(code == 0 and j["overall_eligible"] is True, "control: one label with 320 identical generations is eligible")
+    # 読めない行（途中で切れた行・JSON でない行・項目の欠けた行）。
+    for name, junk in (("torn", '{"schema":1,"time_utc":"2026-01-10T00:00:00Z","label":"1","fa'), ("garbage", "not json at all"),
+                       ("no_status", json.dumps({"schema": 1, "time_utc": "2026-01-10T00:00:00Z", "label": "1", "fast_solver": "aaaa", "fast": {}, "snapshot": {}})),
+                       ("no_time", line(5, label="1", seq=9001, edit=lambda x: x.pop("time_utc"))),
+                       ("no_daemon", line(5, label="1", edit=lambda x: x.pop("daemon")))):
+        lines = good["1"][:100] + [junk] + good["1"][100:]
+        code, j = run("bad_line_" + name, {"1": lines}, "--require-labels", "1")
+        g = group(j, "1")
+        c.check(code == 1 and g["eligible"] is False and g["unparsable_lines"] == 1, f"an unreadable line ({name}) in the label's own file: not eligible", g["reasons"])
+    # label をパスから決めるとき: 3つの book が1つのファイルに混ざっている。
+    mixed = []
+    for i in range(320):
+        for k, x in enumerate(("1", "2", "3")):
+            mixed.append(line(i, label="default", pid=7, seq=3 * i + k + 1, edit=lambda v, x=x, i=i: v["snapshot"].update(source=f"C:/book_{x}/backup/s{i}.ybb", graph_fingerprint=f"{x}-{i}")))
+    lfs = ("--label-from-source", r"book_(1|2|3)")
+    code, j = run("lfs_good", {"default": mixed}, *req, *lfs)
+    c.check(code == 0 and j["overall_eligible"] is True and group(j, "3")["consecutive_identical_unique_graphs"] == 320, "labels from the snapshot path: three books in one file, all eligible")
+    code, j = run("lfs_torn", {"default": mixed[:500] + ['{"schema":1,"time_utc":"2026-01-10T'] + mixed[500:]}, *req, *lfs)
+    c.check(code == 1 and j["overall_eligible"] is False and all(group(j, x)["unparsable_lines"] == 1 and not group(j, x)["eligible"] for x in ("1", "2", "3")),
+            "labels from the snapshot path: an unreadable line counts against every label in that file (it cannot be attributed)", [group(j, x)["reasons"] for x in ("1", "2", "3")])
+    code, j = run("lfs_only_garbage_file", {"default": mixed, "other": ["garbage", "more garbage"]}, *req, *lfs)
+    c.check(code == 1 and j["overall_eligible"] is False and j["unattributed_unparsable_lines"] == 2 and j["blockers"],
+            "labels from the snapshot path: a file with only unreadable lines blocks the overall verdict", j["blockers"])
+    stray = mixed + [line(400, "mismatch", label="default", pid=7, seq=961, source="C:/somewhere/else/s.ybb")]
+    code, j = run("lfs_unmatched_mismatch", {"default": stray}, *req, *lfs)
+    c.check(code == 1 and j["overall_eligible"] is False and any("当たらない" in b for b in j["blockers"]),
+            "labels from the snapshot path: a mismatch on a path the pattern does not match is not hidden", j["blockers"])
+    code, j = run("lfs_ambiguous", {"default": mixed + [line(400, label="default", pid=7, seq=961, source="C:/book_1/copy_of_book_2/s.ybb")]}, *req, *lfs)
+    c.check(code == 1 and any("複数" in b for b in j["blockers"]), "labels from the snapshot path: a path matching two different labels blocks the verdict", j["blockers"])
+    code, j = run("lfs_stray_label", {"default": mixed}, *req, "--label-from-source", r"(book)_\d")
+    c.check(code == 1 and j["overall_eligible"] is False, "labels from the snapshot path: a pattern that yields labels outside --require-labels is not accepted", j["blockers"])
+    # 既定の label の決め方で、行の label とファイル名が合わない。
+    code, j = run("label_differs", {"1": good["1"][:319] + [line(319, "mismatch", label="2")]}, "--require-labels", "1")
+    c.check(code == 1 and group(j, "1")["unparsable_lines"] == 1, "a line whose label differs from its file name is not silently dropped", group(j, "1")["reasons"])
+    # メモリの上限を指定したとき。
+    code, j = run("mem_ok", one, "--require-labels", "1", "--max-fast-memory-gb", "2")
+    c.check(code == 0, "memory limit given and every line measured below it: eligible")
+    code, j = run("mem_over", {"1": good["1"][:319] + [line(319, label="1", peak=3 << 30)]}, "--require-labels", "1", "--max-fast-memory-gb", "2")
+    c.check(code == 1 and "超える" in " ".join(group(j, "1")["reasons"]), "memory limit given and one line above it: not eligible", group(j, "1")["reasons"])
+    for name, edit in (("missing", lambda x: x["fast"]["worker"].pop("peak_memory")), ("zero", lambda x: x["fast"]["worker"].update(peak_memory=0)),
+                       ("null", lambda x: x["fast"]["worker"].update(peak_memory=None)), ("no_worker", lambda x: x["fast"].pop("worker")),
+                       ("text", lambda x: x["fast"]["worker"].update(peak_memory="1073741824"))):
+        code, j = run("mem_all_" + name, {"1": [line(i, label="1", edit=edit) for i in range(320)]}, "--require-labels", "1", "--max-fast-memory-gb", "2")
+        g = group(j, "1")
+        c.check(code == 1 and g["consecutive_identical_without_memory_measurement"] == 320, f"memory limit given but no measurement on any line ({name}): not eligible", g["reasons"])
+        code2, _ = run("mem_all_" + name + "_nolimit", {"1": [line(i, label="1", edit=edit) for i in range(320)]}, "--require-labels", "1")
+        c.check(code2 == 0, f"control: the same ledger without a memory limit is eligible ({name})")
+    code, j = run("mem_one_missing", {"1": good["1"][:200] + [line(200, label="1", edit=lambda x: x["fast"]["worker"].pop("peak_memory"))] + good["1"][201:]},
+                  "--require-labels", "1", "--max-fast-memory-gb", "2")
+    c.check(code == 1 and group(j, "1")["consecutive_identical_without_memory_measurement"] == 1, "memory limit given and one line without a measurement: not eligible")
+    # 「一致」と書いてあるが、中身が一致の記録になっていない行。
+    for name, edit in (("flag_false", lambda x: x["fast"].update(identical=False)), ("verified_false", lambda x: x["fast"].update(verified=False)),
+                       ("mismatched_1", lambda x: x["fast"].update(mismatched_positions=1)), ("size_mismatch", lambda x: x["fast"].update(size_mismatch=True)),
+                       ("positions_text", lambda x: (x["snapshot"].update(positions="1000"), x["fast"].update(compared_positions="1000"))),
+                       ("positions_zero", lambda x: (x["snapshot"].update(positions=0), x["fast"].update(compared_positions=0))),
+                       ("no_positions", lambda x: (x["snapshot"].pop("positions"), x["fast"].pop("compared_positions"))),
+                       ("ref_not_ok", lambda x: x["ref"].update(ok=False)), ("fingerprint_differs", lambda x: x["fast"].update(output_fingerprint="other")),
+                       ("no_fingerprint", lambda x: (x["ref"].pop("output_fingerprint"), x["fast"].pop("output_fingerprint"))),
+                       ("no_graph_fingerprint", lambda x: x["snapshot"].pop("graph_fingerprint")), ("by_field", lambda x: x["fast"].update(mismatch_by_field={"selected": 1}))):
+        code, j = run("inconsistent_" + name, {"1": good["1"][:10] + [line(10, label="1", edit=edit)] + good["1"][11:]}, "--require-labels", "1")
+        g = group(j, "1")
+        c.check(code == 1 and g["identical_but_incomplete"] == 1 and g["consecutive_identical"] == 309, f"an 'identical' line that is not a complete identical record ({name}): not eligible", g["reasons"])
+    code, j = run("unknown_status", {"1": good["1"][:10] + [line(10, "mystery", label="1")] + good["1"][11:]}, "--require-labels", "1")
+    c.check(code == 1 and group(j, "1").get("unknown_status") == 1, "an unknown status is not treated as success")
+    # 記録の抜け: 通し番号が飛んでいる（その世代の結果は分からない）。
+    code, j = run("seq_gap", {"1": good["1"][:300] + good["1"][301:] + [line(i, label="1") for i in range(320, 400)]}, "--require-labels", "1", "--now", "2026-02-05T00:00:00Z")
+    g = group(j, "1")
+    c.check(code == 1 and g["missing_sequence_numbers"] == 1 and g["consecutive_identical"] == 99, "a missing sequence number (a solve that left no record) resets the consecutive count", g["reasons"])
+    code, j = run("seq_gap_old", {"1": good["1"][:10] + good["1"][11:] + [line(i, label="1") for i in range(320, 400)]}, "--require-labels", "1", "--now", "2026-02-05T00:00:00Z")
+    c.check(code == 0 and group(j, "1")["consecutive_identical"] == 389, "control: a gap long ago leaves 389 consecutive generations after it, which is enough")
+    # 累積欄のほうが異常を多く数えている（行が消えた・書けなかった）。
+    code, j = run("cumulative_more", {"1": good["1"][:319] + [line(319, label="1", edit=lambda x: x.update(cumulative={"mismatch": 1, "timeout": 0}))]}, "--require-labels", "1")
+    g = group(j, "1")
+    c.check(code == 1 and g["fast_faults_only_in_cumulative"] == {"mismatch": 1}, "a mismatch that only the cumulative counters remember still disqualifies", g["reasons"])
+    # 古い記録・未来の記録。
+    code, j = run("stale", one, "--require-labels", "1", "--now", "2026-03-15T00:00:00Z")
+    c.check(code == 1 and "古い" in " ".join(group(j, "1")["reasons"]), "the last record is weeks old: not eligible", group(j, "1")["reasons"])
+    code, j = run("future", one, "--require-labels", "1", "--now", "2026-01-20T00:00:00Z")
+    c.check(code == 1 and "未来" in " ".join(group(j, "1")["reasons"]), "the last record is in the future: not eligible", group(j, "1")["reasons"])
+    # 同じフォルダの写しを重ねて渡しても、実績は増えない。
+    d = c.run / "report" / "dup"
+    d.mkdir(parents=True)
+    half = good["1"][:160]
+    (d / "ledger-1.jsonl").write_text("\n".join(half) + "\n", encoding="utf-8")
+    (d / "ledger-1.20260101T000000Z.jsonl").write_text("\n".join(half) + "\n", encoding="utf-8")
+    r = subprocess.run([sys.executable, str(script), str(d), "--json", "--now", "2026-01-15T00:00:00Z", "--require-labels", "1"], capture_output=True, timeout=120)
+    j = json.loads(r.stdout.decode())
+    c.check(r.returncode == 1 and group(j, "1")["generations"] == 160 and j["duplicate_lines_ignored"] == 160, "the same lines read twice are counted once", group(j, "1")["reasons"])
+    r = subprocess.run([sys.executable, str(script), str(c.run / "report" / "nothing-here"), "--json"], capture_output=True, timeout=120)
+    c.check(r.returncode == 2, "no ledger files: exit code 2")
 
-TESTS = [("report", t_report), ("modes", t_modes), ("chain", t_chain), ("stale", t_stale), ("ref_failure", t_ref_failure), ("faults", t_faults), ("breaker", t_breaker),
+
+TESTS = [("report", t_report), ("modes", t_modes), ("chain", t_chain), ("stale", t_stale), ("ref_failure", t_ref_failure), ("faults", t_faults), ("budget", t_budget), ("breaker", t_breaker),
          ("ledger", t_ledger), ("ledger_off", t_ledger_off), ("corrupt", t_corrupt), ("disk_full", t_disk_full),
          ("kill_write", t_kill_write), ("kill_solve", t_kill_solve), ("two_daemons", t_two_daemons), ("commands", t_commands), ("protocol", t_protocol),
          ("memory", t_memory)]

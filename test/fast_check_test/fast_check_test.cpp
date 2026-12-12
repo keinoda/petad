@@ -256,6 +256,25 @@ int main(int argc, char** argv) {
 	const uint64_t n = argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 20000;
 	const uint64_t seed = argc > 2 ? std::strtoull(argv[2], nullptr, 10) : 7;
 	const uint64_t limit_mb = argc > 3 ? std::strtoull(argv[3], nullptr, 10) : 1024; // 0 なら上限なし（sanitizer 用）
+	// "trust": Job の設定の読み戻しを省く（wine 用。wine は読み戻しに 0 を返すので、省かないと子を動かせない）。
+	// "untrusted-fails": 読み戻しを省かないと、どの検査も子を動かさずに setup_failed になることを確かめる（wine 用）。
+	const std::string job_mode = argc > 4 ? argv[4] : "";
+	const bool trust = job_mode == "trust";
+	if (job_mode == "untrusted-fails") {
+		Case c0 = make_case(2000, seed);
+		petad::SolveOutput ref0;
+		{ petad::PetaGraph graph(c0.data()); petad::solve_reference<YaneuraOu::Book::PetaRetrograde::Solver>(graph, ref0); }
+		for (const char* fault : {"", "hang", "alloc", "crash"}) {
+			fc::Options opt;
+			opt.timeout_s = 20; opt.memory_limit = limit_mb << 20; opt.fault = fault;
+			const fc::Result r = fc::run_isolated(c0.data(), petad::output_arrays(ref0), opt);
+			std::printf("%-8s -> %-13s started=%d total %.2fs  %s\n", fault[0] ? fault : "(none)", fc::status_name(r.status), int(r.worker_started), r.total_s, r.detail.c_str());
+			EXPECT(r.status == fc::Status::SetupFailed && !r.worker_started && !r.contained && !r.memory_limited && r.total_s < 10,
+				std::string("limits that cannot be confirmed: the worker is not run (fault '") + fault + "')");
+		}
+		std::printf("%d checks, %d failed\n", g_checked, g_failed);
+		return g_failed ? 1 : 0;
+	}
 	test_compare();
 	test_fingerprint();
 	test_packed_sfen();
@@ -291,6 +310,7 @@ int main(int argc, char** argv) {
 		{"bad_exit", fc::Status::Crash, 120},
 		{"garbage_header", fc::Status::Crash, 120},
 		{"spawn_fail", fc::Status::SetupFailed, 120},
+		{"limit_fail", fc::Status::SetupFailed, 120},
 		{"hang", fc::Status::Timeout, 2},
 		{"spin", fc::Status::Timeout, 2},
 	};
@@ -299,6 +319,7 @@ int main(int argc, char** argv) {
 		opt.timeout_s = e.timeout;
 		opt.memory_limit = limit_mb << 20;
 		opt.fault = e.fault;
+		opt.test_trust_unverified_limits = trust;
 		const fc::Result r = fc::run_isolated(c.data(), ref_arrays, opt);
 		const std::string name = std::string("fault '") + e.fault + "'";
 		std::printf("%-18s -> %-13s verified=%d total %.2fs worker %.2fs peak %lluMB exit %lld  %s\n", e.fault[0] ? e.fault : "(none)", fc::status_name(r.status),
@@ -324,18 +345,46 @@ int main(int argc, char** argv) {
 			EXPECT(r.diff.size_mismatch && r.diff.compared_positions == n && r.diff.mismatched_positions == 0, name + ": sizes");
 		if (e.status == fc::Status::Timeout)
 			EXPECT(r.worker_wall_s >= e.timeout && r.worker_wall_s < e.timeout + 10, name + ": terminated near the timeout");
+		// 子は、囲い（Job / rlimit）に入れてからでなければ動かさない。囲いを掛けられなければ、動かさずに setup_failed にする。
+		if (std::string(e.fault) == "limit_fail" || std::string(e.fault) == "spawn_fail") {
+			EXPECT(!r.worker_started && !r.contained && !r.memory_limited, name + ": the worker never ran");
+			EXPECT(r.detail.find("not started") != std::string::npos || r.detail.find("before it ran") != std::string::npos || std::string(e.fault) == "spawn_fail", name + ": the detail says the worker was not started");
+		} else {
+			EXPECT(r.worker_started && r.contained, name + ": the worker ran inside its containment");
+			EXPECT(r.memory_limited == (limit_mb != 0 && !trust), name + ": memory limit flag matches the request");
+		}
+		EXPECT(!r.deadline_limited && r.timeout_used_s == e.timeout, name + ": the timeout was used as given");
 		// 何が起きても、親の reference の結果とグラフは変わらない。
 		EXPECT(petad::output_fingerprint(petad::output_arrays(ref), petad::SerialRun()) == ref_fp, name + ": reference output unchanged");
 		EXPECT(petad::graph_fingerprint(c.data(), petad::SerialRun()) == graph_fp, name + ": graph unchanged");
+	}
+	{
+		// solve 全体の時間枠（deadline）: 制限時間が長くても、deadline までに子を終わらせる。
+		fc::Options opt;
+		opt.timeout_s = 120; opt.memory_limit = limit_mb << 20; opt.fault = "hang";
+		opt.test_trust_unverified_limits = trust;
+		opt.deadline = petad::os::monotonic_seconds() + 3;
+		const fc::Result r = fc::run_isolated(c.data(), ref_arrays, opt);
+		std::printf("%-18s -> %-13s total %.2fs timeout used %.2fs  %s\n", "hang (deadline 3s)", fc::status_name(r.status), r.total_s, r.timeout_used_s, r.detail.c_str());
+		EXPECT(r.status == fc::Status::Timeout && r.deadline_limited && r.timeout_used_s <= 3.0 && r.timeout_used_s > 1.0 && r.total_s < 3 + 10, "deadline: the worker is stopped by the deadline, not the longer timeout");
+		// deadline を過ぎていれば、子を起動しない。
+		opt.deadline = petad::os::monotonic_seconds() - 1;
+		const fc::Result late = fc::run_isolated(c.data(), ref_arrays, opt);
+		EXPECT(late.status == fc::Status::Timeout && !late.worker_started && late.worker_wall_s == 0 && late.total_s < 5, "deadline already passed: the worker is not started");
+		// deadline に余裕があれば、普通に一致する。
+		opt.fault.clear(); opt.deadline = petad::os::monotonic_seconds() + 600;
+		const fc::Result fine = fc::run_isolated(c.data(), ref_arrays, opt);
+		EXPECT(fine.status == fc::Status::Identical && !fine.deadline_limited && fine.timeout_used_s == 120, "deadline far away: nothing changes");
 	}
 	if (limit_mb) {
 		// 実際に上限まで確保させる（上限が効いていること）。
 		fc::Options opt;
 		opt.timeout_s = 120; opt.memory_limit = uint64_t(256) << 20; opt.fault = "alloc";
+		opt.test_trust_unverified_limits = trust;
 		const fc::Result r = fc::run_isolated(c.data(), ref_arrays, opt);
 		std::printf("%-18s -> %-13s peak %lluMB exit %lld  %s\n", "alloc (256MB cap)", fc::status_name(r.status), (unsigned long long)(r.worker_peak_memory >> 20), r.exit_code, r.detail.c_str());
 		EXPECT(r.status == fc::Status::OutOfMemory || r.status == fc::Status::Crash, "alloc under a memory limit fails in the worker only");
-		EXPECT(r.memory_limited, "memory limit was applied");
+		EXPECT(r.memory_limited == !trust, "memory limit was applied (and confirmed, unless the confirmation was skipped for wine)");
 		EXPECT(r.worker_peak_memory < (uint64_t(1200) << 20), "worker memory stayed bounded");
 	}
 	std::printf("%d checks, %d failed\n", g_checked, g_failed);

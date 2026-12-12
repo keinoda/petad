@@ -18,6 +18,14 @@ MODE:
   ready_ref         起動時の応答の solver を ref にする
   faults_identical  故障の試験で、異常の判定（crash など）を identical に書き換える
   stale_write       失敗した load / apply の後の write に ok:true と答える
+  no_memory_limit   一致した solve の応答で、fast_check.worker.memory_limited を false にする（上限を確かめずに子を動かした、という応答）
+  not_contained     一致した solve の応答で、fast_check.worker.contained を false にする
+  limit_fail_ran    故障 limit_fail（上限を掛けられない）の応答で、子が動いたことにする
+  budget_too_large  config と solve の応答で、solve の時間枠を 5000 秒にする（GUI の待機制限より長い）
+  budget_limited    一致した solve の応答で、fast_check.budget_limited を true にする
+  no_budget_fields  solve の応答から、時間枠の項目を消す
+  budget_overrun    時間枠で打ち切るはずの solve（budget_clip）の応答を 40 秒遅らせ、budget_limited を false にする
+  budget_no_skip    時間が残っていない solve（budget_skip）で、検査をしたことにする
 """
 import json
 import os
@@ -76,6 +84,27 @@ def main():
                 fc["ledger"]["ok"] = False
             elif mode == "faults_identical" and fc.get("status") not in ("identical", "mismatch"):
                 fc["status"], fc["identical"], fc["verified"] = "identical", True, True
+            elif mode == "no_memory_limit" and fc.get("status") == "identical":
+                fc["worker"]["memory_limited"] = False
+            elif mode == "not_contained" and fc.get("status") == "identical":
+                fc["worker"]["contained"] = False
+            elif mode == "limit_fail_ran" and fc.get("status") == "setup_failed":
+                fc["worker"]["started"] = True
+            elif mode == "budget_too_large":
+                fc["budget_s"] = 5000
+            elif mode == "budget_limited" and fc.get("status") == "identical":
+                fc["budget_limited"] = True
+            elif mode == "no_budget_fields":
+                for k in ("budget_s", "budget_reserve_s", "budget_limited", "elapsed_before_check_s", "timeout_wanted_s", "skip_reason"):
+                    fc.pop(k, None)
+            elif mode == "budget_overrun" and fc.get("status") == "timeout" and fc.get("budget_limited") is True:
+                time.sleep(40)
+                fc["budget_limited"] = False
+            elif mode == "budget_no_skip" and fc.get("skip_reason") == "time_budget":
+                fc["skip_reason"] = None
+                fc["status"] = "timeout"
+        if word == "config" and mode == "budget_too_large" and r.get("ok"):
+            r["solve_budget_s"] = 5000
         if word == "write" and r.get("ok"):
             writes += 1
             path = command.split(" ", 1)[1]

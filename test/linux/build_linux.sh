@@ -11,7 +11,8 @@
 #   petad_ref_<variant>    起動時 ref の petad（release のみ）
 #   ybb_gen                合成 snapshot の生成器（release のみ）
 #   fast_check_test solver_diff graph_replay   やねうら王なしの試験（release / asan）
-#   petad_mingw.exe fast_check_test.exe        Windows 用（mingw。wine で動かす）
+#   scale_check            本番規模の合成グラフで「ref → 高速版を別プロセスで検査」の時間とメモリを測る（release / mingw）
+#   petad_mingw.exe fast_check_test.exe scale_check.exe   Windows 用（mingw。wine で動かす）
 # upstream の作業コピーには書き込まない（ソースを WORK へ写してからビルドする）。
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")/../.." && pwd)
@@ -63,7 +64,7 @@ for v in "${VARIANTS[@]}"; do
     build_petad clang++ "$FLAGS" "$WORK/obj-release" "$WORK/bin/petad_ref_release" Ref -fuse-ld=lld -lpthread
     OBJS=$(find "$WORK/obj-release" -name '*.o' ! -path "$WORK/obj-release/main.o" | sort)
     clang++ $FLAGS -I"$SRC" "$HERE/test/tools/ybb_gen.cpp" $OBJS -o "$WORK/bin/ybb_gen" -fuse-ld=lld -lpthread
-    for t in fast_check_test solver_diff graph_replay; do
+    for t in fast_check_test solver_diff graph_replay scale_check; do
       g++ -std=c++17 -O2 -Wall -Wextra -I"$HERE/solver/upstream" -I"$HERE/src" "$HERE/test/$t/$t.cpp" -o "$WORK/bin/$t" -lpthread
     done
     ;;
@@ -99,6 +100,7 @@ for v in "${VARIANTS[@]}"; do
       || { tail -20 "$WORK/obj-mingw.log" >&2; exit 1; }
     build_petad $CXX "$FLAGS" "$WORK/obj-mingw" "$WORK/bin/petad_mingw.exe" Checked -static -Wl,--stack,25000000 -lpthread -lpsapi
     $CXX -std=c++17 -O2 -Wall -Wextra -I"$HERE/solver/upstream" -I"$HERE/src" "$HERE/test/fast_check_test/fast_check_test.cpp" -o "$WORK/bin/fast_check_test.exe" -static -lpsapi
+    $CXX -std=c++17 -O2 -Wall -Wextra -I"$HERE/solver/upstream" -I"$HERE/src" "$HERE/test/scale_check/scale_check.cpp" -o "$WORK/bin/scale_check.exe" -static -lpsapi
     ;;
   *) echo "unknown variant $v" >&2; exit 1 ;;
   esac

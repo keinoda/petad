@@ -338,8 +338,9 @@ struct ChildOutcome {
 	enum Kind { SPAWN_FAILED, EXITED, CRASHED, TIMED_OUT };
 	Kind kind = SPAWN_FAILED;
 	long long exit_code = -1;       // EXITED: 終了コード。CRASHED: Windows は例外コード、POSIX はシグナル番号
-	uint64_t peak_memory = 0;       // 子の確保量の最大（Windows は commit、POSIX は常駐量）。分からなければ 0
-	bool memory_limited = false;    // メモリ上限を実際に掛けられたか
+	uint64_t peak_memory = 0;       // 子の確保量の最大（Windows は commit。Linux は private の常駐量を約 20ms おきに見た最大）。分からなければ 0
+	bool memory_limited = false;    // メモリ上限を実際に掛けられたか（掛けたことを確かめてから子を動かす）
+	bool contained = false;         // 子を囲いに入れてから動かしたか（Windows は Job、POSIX は rlimit と親の死の通知）。false なら子は動いていない
 	double seconds = 0;
 	std::string detail;
 };
@@ -349,6 +350,9 @@ struct ChildOptions {
 	uint64_t memory_limit = 0;        // 子が自分で確保できる量の上限。0 なら掛けない
 	uint64_t shared_bytes = 0;        // 子が写す共有メモリの合計（POSIX ではアドレス空間の上限に足す）
 	bool test_missing_exe = false;    // 試験用: 存在しない exe を起動しようとする（起動失敗の経路を通すため）
+	bool test_limit_failure = false;  // 試験用: 囲い（Job / rlimit）を掛けるのに失敗したことにする（子を動かさない経路を通すため）
+	bool test_trust_unverified_job = false; // 試験用（Windows）: Job の設定を読み戻して確かめる手順を省く。wine は読み戻しに 0 を返すので、
+	                                        // これが無いと wine では子を一度も動かせない。memory_limited は false のままにする（確かめていないので）
 };
 
 #ifdef _WIN32
@@ -368,7 +372,8 @@ inline std::wstring quote_windows_arg(const std::wstring& a) {
 #endif
 
 // 自分自身の exe を args つきで起動し、終わるか時間切れになるまで待つ。
-// 子は標準入出力を引き継がない（常駐プロセスの応答に混ざらない）。親が死ねば子も終わる（Windows）。
+// 子は標準入出力を引き継がない（常駐プロセスの応答に混ざらない）。親が死ねば子も終わる。
+// 上限（メモリ）と「親が死ねば終わる」設定を掛けられなかったときは、子を動かさずに SPAWN_FAILED を返す。
 inline ChildOutcome run_self(const std::vector<std::string>& args, const ChildOptions& opt) {
 	ChildOutcome out;
 	const double t0 = monotonic_seconds();
@@ -383,28 +388,71 @@ inline ChildOutcome run_self(const std::vector<std::string>& args, const ChildOp
 	std::vector<wchar_t> cmdline(cmd.begin(), cmd.end());
 	cmdline.push_back(0);
 
+	// 子は必ず Job に入れてから動かす。Job を作れない・上限を設定できない・子を入れられない・設定が効いていることを確かめられない、
+	// のどれかが起きたら、子を一度も動かさずに終わらせて SPAWN_FAILED を返す（上限なしで高速版を動かすことはしない）。
+	auto win_error = [](const char* what) { return std::string(what) + " failed (Windows error " + std::to_string(GetLastError()) + ")"; };
 	HANDLE job = CreateJobObjectW(nullptr, nullptr);
-	if (job) {
+	if (!job) { out.detail = win_error("CreateJobObject") + "; the fast worker was not started"; return out; }
+	// 上限は 64KiB の倍数へ切り上げて頼む。Windows は Job のメモリ上限をページ単位で持つので、半端な値を頼むと、
+	// 読み戻した値が頼んだ値と食い違い、「効いていない」と見分けが付かなくなる。
+	const uint64_t limit_unit = 65536;
+	const uint64_t memory_limit = opt.memory_limit > ~uint64_t(0) - limit_unit ? opt.memory_limit : (opt.memory_limit + limit_unit - 1) / limit_unit * limit_unit;
+	const DWORD want_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION | (memory_limit ? JOB_OBJECT_LIMIT_PROCESS_MEMORY : 0);
+	// 読み戻しで必ず確かめるもの: 親が消えたら子も終わること、メモリ上限。（未処理例外での終了は、効かなくても制限時間で止まる。）
+	const DWORD must_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | (memory_limit ? JOB_OBJECT_LIMIT_PROCESS_MEMORY : 0);
+	{
 		JOBOBJECT_EXTENDED_LIMIT_INFORMATION limit{};
-		limit.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
-		if (opt.memory_limit) {
-			limit.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
-			limit.ProcessMemoryLimit = SIZE_T(opt.memory_limit);
+		limit.BasicLimitInformation.LimitFlags = want_flags;
+		if (memory_limit) limit.ProcessMemoryLimit = SIZE_T(memory_limit);
+		if (memory_limit && uint64_t(limit.ProcessMemoryLimit) != memory_limit) {
+			out.detail = "the memory limit does not fit this platform; the fast worker was not started";
+			CloseHandle(job);
+			return out;
 		}
-		if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limit, sizeof(limit))) { CloseHandle(job); job = nullptr; }
+		if (opt.test_limit_failure || !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limit, sizeof(limit))) {
+			out.detail = (opt.test_limit_failure ? std::string("SetInformationJobObject failed (injected by test hook)") : win_error("SetInformationJobObject")) + "; the fast worker was not started";
+			CloseHandle(job);
+			return out;
+		}
 	}
 	STARTUPINFOW si{};
 	si.cb = sizeof(si);
 	PROCESS_INFORMATION pi{};
 	if (!CreateProcessW(exe.data(), cmdline.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &si, &pi)) {
-		out.detail = "CreateProcess failed (Windows error " + std::to_string(GetLastError()) + ")";
-		if (job) CloseHandle(job);
+		out.detail = win_error("CreateProcess");
+		CloseHandle(job);
 		return out;
 	}
-	const bool in_job = job && AssignProcessToJobObject(job, pi.hProcess);
-	out.memory_limited = in_job && opt.memory_limit != 0;
-	if (!in_job) out.detail = "job object not available; running without memory limit";
-	ResumeThread(pi.hThread);
+	// ここから先で失敗したら、止めたままの子を終わらせる（まだ1命令も動いていない）。
+	auto abandon = [&](const std::string& why) {
+		TerminateProcess(pi.hProcess, 0xFFFF0002u);
+		WaitForSingleObject(pi.hProcess, 30000);
+		CloseHandle(pi.hThread);
+		CloseHandle(pi.hProcess);
+		CloseHandle(job);
+		out.detail = why + "; the fast worker was terminated before it ran";
+		out.seconds = monotonic_seconds() - t0;
+		return out;
+	};
+	if (!AssignProcessToJobObject(job, pi.hProcess)) return abandon(win_error("AssignProcessToJobObject"));
+	{
+		// 設定が実際に効いていること（子がこの Job の中にいて、上限が頼んだ値であること）を読み戻して確かめる。
+		BOOL inside = FALSE;
+		if (!IsProcessInJob(pi.hProcess, job, &inside) || !inside) return abandon("the fast worker is not inside its job object");
+		if (!opt.test_trust_unverified_job) {
+			JOBOBJECT_EXTENDED_LIMIT_INFORMATION now{};
+			if (!QueryInformationJobObject(job, JobObjectExtendedLimitInformation, &now, sizeof(now), nullptr)) return abandon(win_error("QueryInformationJobObject"));
+			if ((now.BasicLimitInformation.LimitFlags & must_flags) != must_flags)
+				return abandon("the job object did not keep the requested limits (flags " + std::to_string(now.BasicLimitInformation.LimitFlags) + ", wanted " + std::to_string(must_flags) + ")");
+			// 上限は、頼んだ値より緩くなく、1 単位（64KiB）より厳しくもないこと。
+			const uint64_t got = uint64_t(now.ProcessMemoryLimit);
+			if (memory_limit && (got == 0 || got > memory_limit || memory_limit - got >= limit_unit))
+				return abandon("the job object did not keep the requested memory limit (" + std::to_string(got) + " bytes, wanted " + std::to_string(memory_limit) + ")");
+		}
+	}
+	out.contained = true;
+	out.memory_limited = memory_limit != 0 && !opt.test_trust_unverified_job;
+	if (ResumeThread(pi.hThread) == DWORD(-1)) { out.contained = false; out.memory_limited = false; return abandon(win_error("ResumeThread")); }
 	const DWORD waited = WaitForSingleObject(pi.hProcess, DWORD(timeout * 1000.0));
 	if (waited == WAIT_OBJECT_0) {
 		DWORD code = 0;
@@ -412,7 +460,7 @@ inline ChildOutcome run_self(const std::vector<std::string>& args, const ChildOp
 		out.exit_code = (long long)code;
 		out.kind = code >= 0xC0000000u ? ChildOutcome::CRASHED : ChildOutcome::EXITED;
 	} else {
-		if (in_job) TerminateJobObject(job, 0xFFFF0001u);
+		TerminateJobObject(job, 0xFFFF0001u);
 		TerminateProcess(pi.hProcess, 0xFFFF0001u);
 		WaitForSingleObject(pi.hProcess, 30000);
 		out.kind = ChildOutcome::TIMED_OUT;
@@ -420,14 +468,14 @@ inline ChildOutcome run_self(const std::vector<std::string>& args, const ChildOp
 	}
 	PROCESS_MEMORY_COUNTERS pmc{};
 	if (GetProcessMemoryInfo(pi.hProcess, &pmc, sizeof(pmc))) out.peak_memory = pmc.PeakPagefileUsage;
-	if (in_job) {
+	{
 		JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
 		if (QueryInformationJobObject(job, JobObjectExtendedLimitInformation, &info, sizeof(info), nullptr) && info.PeakProcessMemoryUsed > out.peak_memory)
 			out.peak_memory = info.PeakProcessMemoryUsed;
 	}
 	CloseHandle(pi.hThread);
 	CloseHandle(pi.hProcess);
-	if (job) CloseHandle(job);
+	CloseHandle(job);
 #else
 	std::string exe = exe_path();
 	if (exe.empty()) { out.detail = "cannot find own executable"; return out; }
@@ -439,31 +487,87 @@ inline ChildOutcome run_self(const std::vector<std::string>& args, const ChildOp
 	std::vector<char*> argv;
 	for (auto& s : owned) argv.push_back(&s[0]);
 	argv.push_back(nullptr);
+	// 子は、上限（rlimit）と「親が消えたら終わる」設定を掛け終えてから exec する。どれかに失敗したら exec せずに終わり、
+	// 理由をこのパイプで親へ返す（exec に成功するとパイプは自動で閉じ、親は EOF を読む）。上限なしで高速版を動かすことはしない。
+	int report[2] = {-1, -1};
+	if (::pipe(report) != 0) { out.detail = std::string("pipe failed: ") + std::strerror(errno); return out; }
+	::fcntl(report[0], F_SETFD, FD_CLOEXEC);
+	::fcntl(report[1], F_SETFD, FD_CLOEXEC);
+	const pid_t parent_pid = getpid();
 	const pid_t pid = fork();
-	if (pid < 0) { out.detail = std::string("fork failed: ") + std::strerror(errno); return out; }
+	if (pid < 0) { out.detail = std::string("fork failed: ") + std::strerror(errno); ::close(report[0]); ::close(report[1]); return out; }
 	if (pid == 0) {
+		::close(report[0]);
+		auto give_up = [&](int step) {
+			const int msg[2] = {step, errno};
+			const ssize_t w = ::write(report[1], msg, sizeof(msg));
+			(void)w;
+			_exit(126);
+		};
 		// 標準入出力は /dev/null にする。stderr は試験で診断を読めるように残す。
 		const int devnull = ::open("/dev/null", O_RDWR);
 		if (devnull >= 0) { dup2(devnull, 0); dup2(devnull, 1); if (devnull > 2) ::close(devnull); }
+		if (opt.test_limit_failure) { errno = EPERM; give_up(1); }
 		if (opt.memory_limit) {
 			const rlim_t cap = rlim_t(opt.memory_limit + opt.shared_bytes + (uint64_t(512) << 20));
-			struct rlimit rl{cap, cap};
-			setrlimit(RLIMIT_AS, &rl);
+			struct rlimit rl{cap, cap}, now{};
+			if (setrlimit(RLIMIT_AS, &rl) != 0) give_up(1);
+			if (getrlimit(RLIMIT_AS, &now) != 0 || now.rlim_cur != cap) { errno = EINVAL; give_up(1); }
 		}
 		struct rlimit core{0, 0};
 		setrlimit(RLIMIT_CORE, &core);
 #ifdef __linux__
-		prctl(PR_SET_PDEATHSIG, SIGKILL); // 親が先に消えたら子も終わる（Windows では Job の KILL_ON_JOB_CLOSE が同じ役目）
+		// 親が先に消えたら子も終わる（Windows では Job の KILL_ON_JOB_CLOSE が同じ役目）。
+		if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0) give_up(2);
+		if (getppid() != parent_pid) { errno = ESRCH; give_up(2); } // 設定する前に親が消えていた
 #endif
 		execv(exe.c_str(), argv.data());
-		_exit(127);
+		give_up(3);
 	}
+	::close(report[1]);
+	{
+		int msg[2] = {0, 0};
+		ssize_t got = 0;
+		do { got = ::read(report[0], msg, sizeof(msg)); } while (got < 0 && errno == EINTR);
+		::close(report[0]);
+		if (got != 0) {
+			// 子は exec していない（高速版は動いていない）。
+			int st = 0;
+			kill(pid, SIGKILL);
+			while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+			const char* step = got == ssize_t(sizeof(msg)) ? (msg[0] == 1 ? "setting the memory limit" : msg[0] == 2 ? "arming the parent-death signal" : "exec") : "reporting its start";
+			out.detail = std::string(step) + " failed" + (got == ssize_t(sizeof(msg)) ? std::string(": ") + std::strerror(msg[1]) : std::string())
+				+ (opt.test_limit_failure ? " (injected by test hook)" : "") + "; the fast worker was not started";
+			out.seconds = monotonic_seconds() - t0;
+			return out;
+		}
+	}
+	out.contained = true;
 	out.memory_limited = opt.memory_limit != 0;
 	int status = 0;
 	struct rusage usage{};
 	unsigned backoff = 1;
 	bool timed_out = false;
+#ifdef __linux__
+	// 子が自分で確保した量（private の常駐量 RssAnon）を、待つ間に標本で取って最大を残す。
+	// wait4 の ru_maxrss は使えない: fork した時点の「親の写し」の常駐量を含むので、親が大きいと子の値にならない。
+	auto sample_memory = [&]() {
+		char path[64];
+		std::snprintf(path, sizeof(path), "/proc/%lld/status", (long long)pid);
+		if (FILE* f = std::fopen(path, "r")) {
+			char line[256];
+			while (std::fgets(line, sizeof(line), f)) {
+				unsigned long long kb = 0;
+				if (std::sscanf(line, "RssAnon: %llu", &kb) == 1) { if (kb * 1024 > out.peak_memory) out.peak_memory = kb * 1024; break; }
+			}
+			std::fclose(f);
+		}
+	};
+#else
+	auto sample_memory = []() {};
+#endif
 	for (;;) {
+		sample_memory();
 		const pid_t r = wait4(pid, &status, WNOHANG, &usage);
 		if (r == pid) break;
 		if (r < 0 && errno != EINTR) { out.detail = std::string("wait failed: ") + std::strerror(errno); kill(pid, SIGKILL); return out; }
@@ -476,7 +580,9 @@ inline ChildOutcome run_self(const std::vector<std::string>& args, const ChildOp
 		sleep_ms(backoff);
 		if (backoff < 20) backoff *= 2;
 	}
+#ifndef __linux__
 	out.peak_memory = uint64_t(usage.ru_maxrss) * 1024;
+#endif
 	if (timed_out) { out.kind = ChildOutcome::TIMED_OUT; out.exit_code = -1; }
 	else if (WIFEXITED(status)) { out.kind = ChildOutcome::EXITED; out.exit_code = WEXITSTATUS(status); if (out.exit_code == 127) out.detail = "exec may have failed (exit code 127)"; }
 	else if (WIFSIGNALED(status)) { out.kind = ChildOutcome::CRASHED; out.exit_code = WTERMSIG(status); }

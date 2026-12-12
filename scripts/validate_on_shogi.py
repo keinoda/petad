@@ -10,6 +10,10 @@
   - 合格の条件はすべて「必須の検査」として表にする。項目が応答に無い・出力ファイルが無い・命令が失敗した・
     応答が来ない・プロセスが異常終了した、はすべて不合格。
   - 検査を1つでも省略したら（--skip-* や --allow-dirty）、不合格が無くても認定しない。
+  - 高速版の子プロセスが、メモリ上限つきの囲い（Windows の Job）に入ってから動いたことを、応答で確かめる。
+    上限を掛けられなかったときに子が動かないことも、故障の試験で確かめる。
+  - GUI は1命令の応答を 1,800 秒までしか待たない（--gui-command-limit）。候補の各命令がそれより十分早く応答したこと、
+    solve の時間枠（ref + 高速版の検査）がその中に収まる設定であること、時間枠を超えそうなときに検査を打ち切ることを確かめる。
   - 本番の petad.exe は、作業フォルダへ写したものを動かす（本番の場所では何も実行しない・書かない）。
   - 記録（petad_checked_log）は作業フォルダの中へ書かせる（本番の記録と混ざらない）。
 
@@ -51,7 +55,12 @@ BELOW = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
 CANDIDATE_NAME = "petad_checked.exe"
 
 # 故障の試験: (故障, 期待する判定)。alloc はメモリ上限が実際に効くことも見る。
-FAULT_CASES = [("mismatch_one", "mismatch"), ("crash", "crash"), ("hang", "timeout"), ("throw", "fast_error"), ("alloc", "out_of_memory")]
+FAULT_CASES = [("mismatch_one", "mismatch"), ("crash", "crash"), ("hang", "timeout"), ("throw", "fast_error"), ("alloc", "out_of_memory"),
+               ("limit_fail", "setup_failed")]
+# 時間枠の試験: (名前, 期待する判定)。budget_clip は「残り時間で高速版を打ち切る」、budget_skip は「時間が残っていなければ検査しない」。
+BUDGET_CASES = [("budget_clip", "timeout"), ("budget_skip", "skipped")]
+BUDGET_CLIP_EXTRA_S = 45      # budget_clip で、ref が終わった後に高速版へ残す秒数の目安
+GUI_MARGIN_S = 120            # solve の時間枠は、GUI の待機制限よりこの秒数以上短いこと
 FAULT_TIMEOUT_S = 20
 FAULT_MEMORY_LIMIT_MB = 1024
 
@@ -192,6 +201,8 @@ class Validation:
         self.runs = {}      # 実行名 → 応答の並び
         self.sha = {}       # 出力名 → SHA-256
         self.skipped = []   # 省略した検査の説明
+        self.worst_case = []  # checked の solve ごとの「最悪の場合の所要時間」の見積もり
+        self.slowest = {}     # 実行名 → 最も遅かった命令
         self.env = {"PETAD_LEDGER_DIR": str(work / "petad_checked_log"), "PETAD_LABEL": "validate"}
 
     def check(self, name, ok, detail=""):
@@ -280,6 +291,37 @@ class Validation:
                    and g("fast_check", "mismatch_by_field") == {"selected": 0, "keep_ties": 0, "vd_value": 0, "vd_depth": 0},
                    json.dumps(g("fast_check", "mismatch_by_field")))
         self.check(f"{name}: 記録（ledger）に書けた", g("fast_check", "ledger", "ok") is True, g("fast_check", "ledger"))
+        limit = g("fast_check", "memory_limit")
+        self.check(f"{name}: 高速版の子は、メモリ上限つきの囲いに入ってから動いた（上限を確かめた上で起動した）",
+                   g("fast_check", "worker", "started") is True and g("fast_check", "worker", "contained") is True and g("fast_check", "worker", "memory_limited") is True
+                   and isinstance(limit, int) and not isinstance(limit, bool) and limit > 0, json.dumps({"memory_limit": limit, "worker": g("fast_check", "worker")}))
+        self.time_budget_ok(name, r)
+
+    def time_budget_ok(self, name, r):
+        """solve が GUI の待機制限に収まる設定で動いたこと。項目が無ければ不合格。"""
+        g = lambda *k: self.get(r, *k)  # noqa: E731
+        num = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool)  # noqa: E731
+        gui = self.args.gui_command_limit
+        budget, reserve, elapsed = g("fast_check", "budget_s"), g("fast_check", "budget_reserve_s"), g("fast_check", "elapsed_before_check_s")
+        timeout, wanted = g("fast_check", "timeout_s"), g("fast_check", "timeout_wanted_s")
+        self.check(f"{name}: solve の時間枠が GUI の待機制限（{gui:g} 秒）より {GUI_MARGIN_S} 秒以上短い",
+                   num(budget) and 0 < budget <= gui - GUI_MARGIN_S and num(reserve) and reserve >= 30, f"budget_s={budget!r} reserve={reserve!r}")
+        self.check(f"{name}: 高速版に与えた時間は、時間枠のために削られていない（検査も省かれていない）",
+                   g("fast_check", "budget_limited") is False and g("fast_check", "skip_reason") is None and num(timeout) and num(wanted) and timeout == wanted and timeout > 0,
+                   json.dumps({k: g("fast_check", k) for k in ("budget_limited", "skip_reason", "timeout_s", "timeout_wanted_s")}))
+        worst = elapsed + timeout + reserve if num(elapsed) and num(timeout) and num(reserve) else None
+        self.check(f"{name}: 高速版が制限時間いっぱいまで応答しなくても、solve は GUI の待機制限に収まる（ref まで + 制限時間 + 後始末）",
+                   worst is not None and worst <= gui - GUI_MARGIN_S / 2, f"elapsed_before_check_s={elapsed!r} timeout_s={timeout!r} reserve={reserve!r} worst={worst!r} limit={gui:g}")
+        self.worst_case.append({"run": name, "elapsed_before_check_s": elapsed, "timeout_s": timeout, "reserve_s": reserve, "worst_case_s": worst, "measured_s": r.get("_seconds")})
+
+    def commands_within_limit(self, name, results):
+        """候補が、どの命令にも GUI の待機制限より十分早く答えたこと（実測）。"""
+        gui = self.args.gui_command_limit
+        timed = [(r.get("_seconds"), r.get("_command", "")) for r in results if isinstance(r.get("_seconds"), (int, float))]
+        slowest = max(timed, default=(None, ""))
+        self.check(f"{name}: どの命令も GUI の待機制限（{gui:g} 秒）の {GUI_MARGIN_S} 秒以上手前で応答した",
+                   bool(timed) and slowest[0] <= gui - GUI_MARGIN_S, f"最も遅い命令: {slowest[1][:60]} {slowest[0]} 秒")
+        self.slowest[name] = {"seconds": slowest[0], "command": slowest[1][:80]}
 
     def write_ok(self, name, r, solve):
         self.check(f"{name}: write が成功し、ref の結果・同じ世代を書いた",
@@ -348,6 +390,7 @@ def main():
     ap.add_argument("--oracle-threads", type=int, default=2)
     ap.add_argument("--min-free-gb", type=float, default=12.0)
     ap.add_argument("--command-timeout", type=float, default=7200, help="petad の1命令の制限秒（超えたら無応答として強制終了し、不合格）")
+    ap.add_argument("--gui-command-limit", type=float, default=1800, help="本番の GUI が petad の1命令の応答を待つ秒数（既定 1800）。候補がこれに収まることを確かめる")
     ap.add_argument("--oracle-timeout", type=float, default=6 * 3600)
     ap.add_argument("--build-timeout", type=float, default=3600)
     ap.add_argument("--keep-outputs", action="store_true", help="oracle と一致した出力も消さずに残す")
@@ -468,12 +511,20 @@ def validate(args, work, snapshot, previous, head, state, free):
         v.output_matches("production", "production", oracle_sha)
 
     # 6. 候補: 全量。
-    res = v.run("candidate_full", candidate, [(f"threads {args.threads}", 60), (f"load {inp}", T), ("solve", T), ("write {out:candidate_checked}", T),
+    res = v.run("candidate_full", candidate, [(f"threads {args.threads}", 60), ("config", 60), (f"load {inp}", T), ("solve", T), ("write {out:candidate_checked}", T),
                                               ("solver ref", 60), ("solve", T), ("write {out:candidate_ref}", T),
                                               ("solver fast", 60), ("solve-compare", T), ("write {out:candidate_fast}", T), ("stats", T)])
     ready = res[0]
     v.check("candidate_full: 起動時の応答が ok・方式 checked", ready.get("ok") is True and ready.get("cmd") == "ready" and ready.get("solver") == "checked", ready)
     v.check("candidate_full: 起動時の応答の版が --version と同じ", ready.get("version") == build.get("version") and ready.get("git") == build.get("git"), ready)
+    cfg = v.find(res, "config")
+    v.check("candidate_full: 既定の設定（メモリ上限 自動・制限時間 自動・試験用の命令 無効）で動いている",
+            cfg.get("ok") is True and cfg.get("fast_memory_limit") == "auto" and cfg.get("fast_timeout_s") == 0 and cfg.get("test_hooks") is False and cfg.get("test_trust_job") is False,
+            json.dumps({k: cfg.get(k) for k in ("ok", "fast_memory_limit", "fast_timeout_s", "test_hooks", "test_trust_job")}))
+    v.check(f"candidate_full: 既定の solve の時間枠が GUI の待機制限（{args.gui_command_limit:g} 秒）より {GUI_MARGIN_S} 秒以上短い",
+            isinstance(cfg.get("solve_budget_s"), (int, float)) and not isinstance(cfg.get("solve_budget_s"), bool) and 0 < cfg.get("solve_budget_s") <= args.gui_command_limit - GUI_MARGIN_S,
+            f"solve_budget_s={cfg.get('solve_budget_s')!r}")
+    v.commands_within_limit("candidate_full", res)
     load = v.find(res, "load")
     v.check("candidate_full: load が成功", load.get("ok") is True and isinstance(load.get("positions"), int) and load.get("positions") > 0, load.get("error"))
     solve = v.find(res, "solve", 0)
@@ -491,6 +542,7 @@ def validate(args, work, snapshot, previous, head, state, free):
     # 7. 候補: apply の経路（GUI と同じ）。
     res = v.run("candidate_apply", candidate, [(f"threads {args.threads}", 60), (f"load {before}", T), ("solve", T), (f"apply {inp}", T),
                                                ("verify-graph", T), ("check-retro", T), ("solve", T), ("write {out:candidate_apply}", T)])
+    v.commands_within_limit("candidate_apply", res)
     v.checked_solve_ok("candidate_apply（1つ前）", v.find(res, "solve", 0))
     ap_r = v.find(res, "apply")
     v.check("candidate_apply: apply が成功（差分更新 1回）", ap_r.get("ok") is True and ap_r.get("applies_since_load") == 1 and ap_r.get("positions") == load.get("positions"),
@@ -519,6 +571,15 @@ def validate(args, work, snapshot, previous, head, state, free):
                          (f"fast-timeout {FAULT_TIMEOUT_S if fault == 'hang' else 0}", 60),
                          (f"fast-memory-limit {FAULT_MEMORY_LIMIT_MB if fault == 'alloc' else 'auto'}", 60),
                          ("solve", T), ("write {out:fault_" + fault + "}", T)]
+        # 時間枠の試験。ref が終わった時点の残り時間が BUDGET_CLIP_EXTRA_S 秒前後になるように、全量 solve の実測から時間枠を決める。
+        measured = [x for x in (v.get(s, "fast_check", "elapsed_before_check_s") for s in (solve, solve2)) if isinstance(x, (int, float)) and not isinstance(x, bool)]
+        reserve = v.get(solve, "fast_check", "budget_reserve_s")
+        reserve = reserve if isinstance(reserve, (int, float)) and not isinstance(reserve, bool) else 60
+        clip_budget = int(max(measured, default=0) * 1.25 + reserve + BUDGET_CLIP_EXTRA_S + 5)
+        commands += [("test-fast-fault hang", 60), ("fast-timeout 100000", 60), ("fast-memory-limit auto", 60), (f"solve-budget {clip_budget}", 60),
+                     ("solve", T), ("write {out:fault_budget_clip}", T),
+                     ("test-fast-fault none", 60), ("fast-timeout 0", 60), ("solve-budget 1", 60), ("solve", T), ("write {out:fault_budget_skip}", T),
+                     ("solve-budget default", 60)]
         bad_snapshot = work / "truncated.ybb"
         with open(inp, "rb") as f:
             bad_snapshot.write_bytes(f.read(min(1 << 20, max(64, inp.stat().st_size // 2))))
@@ -526,7 +587,8 @@ def validate(args, work, snapshot, previous, head, state, free):
                      (f"apply {bad_snapshot}", T), ("write {out:after_failed_apply}", T), ("solve", T),
                      (f"load {bad_snapshot}", T), ("write {out:after_failed_load}", T)]
         res = v.run("candidate_faults", candidate, commands, env={"PETAD_ENABLE_TEST_HOOKS": "1", "PETAD_FAST_BREAKER": "0", "PETAD_MAX_GRAPH_DUMPS": "0"})
-        v.check("candidate_faults: 試験用の命令が有効になった", v.find(res, "config").get("test_hooks") is True, v.find(res, "config").get("test_hooks"))
+        v.check("candidate_faults: 試験用の命令が有効になった（Job の確認を省く設定は無効のまま）",
+                v.find(res, "config").get("test_hooks") is True and v.find(res, "config").get("test_trust_job") is False, v.find(res, "config"))
         for i, (fault, expected) in enumerate(FAULT_CASES):
             s, w = v.find(res, "solve", i), v.find(res, "write", i)
             fc = s.get("fast_check") if isinstance(s.get("fast_check"), dict) else {}
@@ -545,9 +607,33 @@ def validate(args, work, snapshot, previous, head, state, free):
                 peak = v.get(fc, "worker", "peak_memory")
                 v.check(f"{name}: メモリ上限が実際に効いた（子の最大使用量が上限付近で止まった）",
                         v.get(fc, "worker", "memory_limited") is True and isinstance(peak, int) and 0 < peak <= limit + (768 << 20), json.dumps(fc.get("worker")))
+            if fault == "limit_fail":
+                v.check(f"{name}: メモリ上限を掛けられないときは、子を動かさない", v.get(fc, "worker", "started") is False and v.get(fc, "worker", "contained") is False
+                        and v.get(fc, "worker", "memory_limited") is False, json.dumps(fc.get("worker")))
+            else:
+                v.check(f"{name}: 子は囲いに入ってから動いた", v.get(fc, "worker", "started") is True and v.get(fc, "worker", "contained") is True
+                        and (v.get(fc, "worker", "memory_limited") is True), json.dumps(fc.get("worker")))
             v.write_ok(name, w, s)
             v.output_matches(name, "fault_" + fault, oracle_sha)
-        n = len(FAULT_CASES)
+        for j, (case, expected) in enumerate(BUDGET_CASES):
+            s, w = v.find(res, "solve", len(FAULT_CASES) + j), v.find(res, "write", len(FAULT_CASES) + j)
+            fc = s.get("fast_check") if isinstance(s.get("fast_check"), dict) else {}
+            name = f"時間枠 {case}"
+            num = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool)  # noqa: E731
+            v.check(f"{name}: solve は成功する（ref の結果を採用）", s.get("ok") is True, s.get("error"))
+            v.check(f"{name}: 判定が {expected}・identical と verified は false", fc.get("status") == expected and fc.get("identical") is False and fc.get("verified") is False,
+                    json.dumps({k: fc.get(k) for k in ("status", "identical", "verified", "diff")}))
+            if case == "budget_clip":
+                v.check(f"{name}: 高速版の制限時間を、時間枠の残りに合わせて短くした",
+                        fc.get("budget_limited") is True and fc.get("budget_s") == clip_budget and num(fc.get("timeout_s")) and num(fc.get("timeout_wanted_s"))
+                        and 0 < fc.get("timeout_s") < fc.get("timeout_wanted_s"), json.dumps({k: fc.get(k) for k in ("budget_limited", "budget_s", "timeout_s", "timeout_wanted_s")}))
+                v.check(f"{name}: solve の応答が時間枠（{clip_budget} 秒）のうちに返った（実測）", num(s.get("_seconds")) and s.get("_seconds") <= clip_budget + 15, s.get("_seconds"))
+            else:
+                v.check(f"{name}: 時間が残っていないので検査をしなかった（子を起動していない）",
+                        fc.get("skip_reason") == "time_budget" and v.get(fc, "worker", "started") is False and fc.get("breaker_open") is False, json.dumps(fc)[:300])
+            v.write_ok(name, w, s)
+            v.output_matches(name, "fault_" + case, oracle_sha)
+        n = len(FAULT_CASES) + len(BUDGET_CASES)
         v.checked_solve_ok("故障の後の通常の solve", v.find(res, "solve", n))
         fa = v.find(res, "apply")
         v.check("壊れた snapshot の apply は失敗する", fa.get("ok") is False and bool(fa.get("error")), fa)
@@ -569,7 +655,8 @@ def validate(args, work, snapshot, previous, head, state, free):
     certified = not failed and not v.skipped
     verdict = "CERTIFIED" if certified else "NOT_CERTIFIED"
     report.update({"finished": datetime.datetime.now().isoformat(timespec="seconds"), "verdict": verdict, "sha256": v.sha,
-                   "checks": v.checks, "failed": len(failed), "skipped": v.skipped, "runs": v.runs})
+                   "checks": v.checks, "failed": len(failed), "skipped": v.skipped, "gui_command_limit_s": args.gui_command_limit,
+                   "worst_case_solve": v.worst_case, "slowest_command": v.slowest, "runs": v.runs})
     if failed:
         rejected = work / ("REJECTED_" + CANDIDATE_NAME + ".bin")
         try:
@@ -608,6 +695,13 @@ def validate(args, work, snapshot, previous, head, state, free):
                              f"{r.get('policy_s', 0):.1f} | {r.get('ties_s', 0):.1f} | {check} | {extra} | {r.get('peak_commit', 0) / 2**30:.2f}GB |")
             elif r.get("ok") is False and r.get("_command") not in ("(quit)",):
                 lines.append(f"| {name} | {r.get('_command')} | 失敗 | {str(r.get('error', ''))[:120]} | | | | | | |")
+    lines += ["", f"## GUI の待機制限（{args.gui_command_limit:g} 秒）との関係", "",
+              "「最悪の場合」は、高速版が制限時間いっぱいまで応答しなかったときの solve の所要時間（ref が終わるまでの実測 + 高速版の制限時間 + 後始末の余裕）。", "",
+              "| 実行 | solve の実測 | ref が終わるまで | 高速版の制限時間 | 最悪の場合 |", "|---|---|---|---|---|"]
+    for w in v.worst_case:
+        f1 = lambda x: "?" if not isinstance(x, (int, float)) else f"{x:.1f}s"  # noqa: E731
+        lines.append(f"| {w['run']} | {f1(w['measured_s'])} | {f1(w['elapsed_before_check_s'])} | {f1(w['timeout_s'])} | {f1(w['worst_case_s'])} |")
+    lines += [""] + [f"- {name}: 最も遅かった命令は `{s['command']}` の {s['seconds']} 秒" for name, s in v.slowest.items()]
     lines += ["", "## 必須の検査", "", "| 検査 | 結果 |", "|---|---|"] + [f"| {c['name']} | {c['status']} |" for c in v.checks]
     (work / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines[:12 + len(failed) + len(v.skipped)]))

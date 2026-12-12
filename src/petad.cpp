@@ -7,7 +7,7 @@
 // コマンド(stdinに1行1コマンド、結果は1行JSON):
 //   threads N | load PATH | apply PATH | solve | write PATH | verify-graph | check-retro | stats | quit
 //   solver ref|safe|fast|checked(solve の方式。既定はビルド時に決める) | solve-compare(ref とも解いて一致を確かめる)
-//   version | config | fast-timeout SECONDS | fast-memory-limit MB|auto | fast-check reset
+//   version | config | fast-timeout SECONDS | fast-memory-limit MB|auto | solve-budget SECONDS|default | fast-check reset
 //
 // checked 方式: reference で解いた結果だけを書き出しに使う。そのあと高速版を別プロセスで走らせ(src/fast_check.h)、
 // 結果4配列を全要素で突き合わせて、世代ごとの記録を残す(src/ledger.h)。高速版に何が起きても reference の結果は変わらない。
@@ -691,12 +691,18 @@ struct CheckedConfig {
 	double timeout_factor = 3;      // 自動のとき: ref の solve 時間のこの倍
 	bool memory_limit_auto = true;  // 子のメモリ上限を自動で決める(共有するグラフの3倍 + 512MB)
 	u64 memory_limit_bytes = 0;     // PETAD_FAST_MEM_LIMIT_MB(0 なら上限なし)
+	// solve 1回(ref + 高速版の検査 + 記録)に使ってよい時間。GUI は1命令の応答を 1,800 秒までしか待たないので、それより短くしておく。
+	// ref が終わった時点の残り時間で高速版の制限時間を決め、足りなければ検査をしない(ref の結果はそのまま返す)。0 なら枠なし。
+	double solve_budget_s = 1500;   // PETAD_SOLVE_BUDGET_S / solve-budget
+	double budget_reserve_s = 60;   // 子の強制終了・突き合わせ・記録のために残しておく時間
+	double min_check_s = 30;        // 高速版に与えられる時間がこれより短ければ、検査をしない
 	u64 breaker_threshold = 2;      // 子の異常(異常終了・時間切れ・メモリ不足・起動失敗)がこの回数続いたら検査を休む(PETAD_FAST_BREAKER。0 なら休まない)
 	u64 retry_every = 12;           // 休んでいる間、この世代数ごとに1回だけ試す(PETAD_FAST_RETRY_EVERY。0 なら再起動まで試さない)
 	u64 max_mismatch_reports = 50;  // 食い違いの詳細ファイルの上限(PETAD_MAX_MISMATCH_REPORTS)
 	u64 max_graph_dumps = 2;        // 再現用のグラフ書き出しの上限(PETAD_MAX_GRAPH_DUMPS。1個が本番で約2GB)
 	bool test_hooks = false;        // PETAD_ENABLE_TEST_HOOKS=1 のときだけ試験用の命令を受け付ける
 	string test_fault;              // test-fast-fault で指定した故障(test_hooks のときだけ使う)
+	bool test_trust_job = false;    // PETAD_TEST_TRUST_JOB=1(test_hooks のときだけ): Job の設定の読み戻しを省く。wine での試験専用
 	bool test_ref_fault = false;    // test-ref-fault on: solve 本体(ref)を失敗させる(test_hooks のときだけ使う)
 };
 struct CheckedRuntime {
@@ -812,7 +818,8 @@ static string write_mismatch_report(const petad::fastcheck::Result& res, u64 gra
 }
 
 // 再現用にグラフを書き出す(上限と空き容量を確かめる)。書いたファイル名を返す。
-static string dump_graph_for_reproduction(const petad::GraphData& gd, u64 graph_fp, string& note) {
+// time_left が 0 以上なら、その秒数のうちに書き終わらなければやめる(solve の時間枠を超えないため)。負なら時間の制限なし。
+static string dump_graph_for_reproduction(const petad::GraphData& gd, u64 graph_fp, double time_left, string& note) {
 	const string name = "graph-" + petad::hex64(graph_fp) + ".bin";
 	const string path = g_ledger.file_in_dir(name);
 	std::error_code ec;
@@ -821,20 +828,26 @@ static string dump_graph_for_reproduction(const petad::GraphData& gd, u64 graph_
 	const u64 need = petad::graph_dump_bytes(gd);
 	const u64 free_bytes = sys::free_disk_bytes(g_ledger.dir());
 	if (free_bytes < need * 2 + (u64(1) << 30)) { note = "not enough free disk space for a graph dump (" + std::to_string(need >> 20) + " MB needed with margin)"; return string(); }
-	petad::write_graph_dump(path, gd, graph_fp);
+	if (time_left >= 0 && time_left < 5 + double(need) / double(u64(32) << 20)) {
+		note = "graph dump skipped: not enough time left in the solve budget";
+		return string();
+	}
+	petad::write_graph_dump(path, gd, graph_fp, time_left >= 0 ? sys::monotonic_seconds() + time_left : 0);
 	return name;
 }
 
 // checked 方式の後半。ref の結果(sol)は確定済み。ここで起きた失敗は solve の失敗にしない。
 // 返すのは応答に足す `,"fast_check":{...}`。
-static string run_fast_check(const petad::GraphData& gd, u64 graph_fp, u64 internal_edges, double ref_solve_s, double ref_total_s) noexcept {
+// cmd_t0 は solve 命令を受け取った時刻(seconds())。時間枠はそこから数える。
+static string run_fast_check(const petad::GraphData& gd, u64 graph_fp, u64 internal_edges, double ref_solve_s, double ref_total_s, double cmd_t0) noexcept {
 	namespace fc = petad::fastcheck;
-	string status = "setup_failed", detail, report, graph_dump, ledger_error, notes;
+	string status = "setup_failed", detail, report, graph_dump, ledger_error, notes, skip_reason;
 	fc::Result res;
-	double timeout_s = 0;
+	double timeout_s = 0, timeout_wanted_s = 0;
 	u64 memory_limit = 0;
-	bool ran = false, ledger_ok = false;
+	bool ran = false, ledger_ok = false, budget_limited = false;
 	const double t0 = seconds();
+	const double elapsed_before_check_s = t0 - cmd_t0;
 	const u64 n = gd.n, edges = gd.g_off[gd.n];
 	try {
 		++g_checked.solve_seq;
@@ -843,21 +856,37 @@ static string run_fast_check(const petad::GraphData& gd, u64 graph_fp, u64 inter
 			++g_checked.skipped_since_open;
 			skip = !(g_cfg.retry_every && g_checked.skipped_since_open % g_cfg.retry_every == 0);
 		}
+		// 高速版に与える時間。solve 全体の時間枠に収まるように、ref までに使った時間を引いて決める。
+		timeout_wanted_s = g_cfg.timeout_fixed_s > 0 ? g_cfg.timeout_fixed_s : std::max(g_cfg.timeout_min_s, g_cfg.timeout_factor * ref_solve_s);
+		const double budget_left = g_cfg.solve_budget_s > 0 ? g_cfg.solve_budget_s - g_cfg.budget_reserve_s - elapsed_before_check_s : -1;
 		if (skip) {
 			status = "skipped";
+			skip_reason = "breaker";
 			detail = "fast check is paused after " + std::to_string(g_checked.consecutive_failures) + " consecutive worker failures"
 				+ (g_cfg.retry_every ? "; it is retried every " + std::to_string(g_cfg.retry_every) + " generations" : string("; restart or `fast-check reset` to resume"));
+		} else if (g_cfg.solve_budget_s > 0 && budget_left < g_cfg.min_check_s) {
+			// ref だけで時間枠をほぼ使い切った。高速版は走らせない(検証していない世代として記録する)。子の異常には数えない。
+			status = "skipped";
+			skip_reason = "time_budget";
+			detail = "fast check was not run: " + std::to_string((long long)elapsed_before_check_s) + " s of the " + std::to_string((long long)g_cfg.solve_budget_s)
+				+ " s solve budget were already used when ref finished";
 		} else {
 			fc::Options opt;
-			timeout_s = g_cfg.timeout_fixed_s > 0 ? g_cfg.timeout_fixed_s : std::max(g_cfg.timeout_min_s, g_cfg.timeout_factor * ref_solve_s);
+			timeout_s = timeout_wanted_s;
+			if (g_cfg.solve_budget_s > 0) {
+				if (budget_left < timeout_s) { timeout_s = budget_left; budget_limited = true; }
+				opt.deadline = sys::monotonic_seconds() + budget_left;
+			}
 			memory_limit = g_cfg.memory_limit_auto ? fc::in_layout(n, edges).total * 3 + (u64(512) << 20) : g_cfg.memory_limit_bytes;
 			opt.timeout_s = timeout_s;
 			opt.memory_limit = memory_limit;
-			if (g_cfg.test_hooks) opt.fault = g_cfg.test_fault;
+			if (g_cfg.test_hooks) { opt.fault = g_cfg.test_fault; opt.test_trust_unverified_limits = g_cfg.test_trust_job; }
 			res = fc::run_isolated(gd, solution_arrays(sol), opt);
 			ran = true;
 			status = fc::status_name(res.status);
 			detail = res.detail;
+			if (res.timeout_used_s > 0 || res.status == fc::Status::Timeout) timeout_s = res.timeout_used_s;
+			budget_limited = budget_limited || res.deadline_limited;
 			const bool worker_failure = res.status == fc::Status::Crash || res.status == fc::Status::Timeout
 				|| res.status == fc::Status::OutOfMemory || res.status == fc::Status::SetupFailed;
 			if (worker_failure) {
@@ -881,7 +910,8 @@ static string run_fast_check(const petad::GraphData& gd, u64 graph_fp, u64 inter
 	try {
 		if (ledger_ready && ran && res.status != fc::Status::Identical && res.status != fc::Status::SetupFailed) {
 			string note;
-			try { graph_dump = dump_graph_for_reproduction(gd, graph_fp, note); }
+			const double time_left = g_cfg.solve_budget_s > 0 ? std::max(0.0, g_cfg.solve_budget_s - (seconds() - cmd_t0)) : -1;
+			try { graph_dump = dump_graph_for_reproduction(gd, graph_fp, time_left, note); }
 			catch (const std::exception& e) { note = string("graph dump failed: ") + e.what(); }
 			if (!note.empty()) notes += (notes.empty() ? "" : "; ") + note;
 		}
@@ -905,7 +935,12 @@ static string run_fast_check(const petad::GraphData& gd, u64 graph_fp, u64 inter
 	mm << "},\"first_mismatch\":" << (res.diff.first_mismatch == petad::OutputDiff::NO_POSITION ? string("null") : std::to_string(res.diff.first_mismatch));
 	std::ostringstream wk;
 	wk << "{\"wall_s\":" << res.worker_wall_s << ",\"graph_s\":" << res.worker_graph_s << ",\"solve_s\":" << res.worker_solve_s
-	   << ",\"peak_memory\":" << res.worker_peak_memory << ",\"exit_code\":" << res.exit_code << ",\"memory_limited\":" << (res.memory_limited ? "true" : "false") << "}";
+	   << ",\"peak_memory\":" << res.worker_peak_memory << ",\"exit_code\":" << res.exit_code << ",\"memory_limited\":" << (res.memory_limited ? "true" : "false")
+	   << ",\"started\":" << (res.worker_started ? "true" : "false") << ",\"contained\":" << (res.contained ? "true" : "false") << "}";
+	std::ostringstream bd; // 時間枠(応答と記録で共通)
+	bd << "\"skip_reason\":" << (skip_reason.empty() ? string("null") : json_string(skip_reason)) << ",\"timeout_wanted_s\":" << timeout_wanted_s
+	   << ",\"budget_s\":" << g_cfg.solve_budget_s << ",\"budget_reserve_s\":" << g_cfg.budget_reserve_s
+	   << ",\"budget_limited\":" << (budget_limited ? "true" : "false") << ",\"elapsed_before_check_s\":" << elapsed_before_check_s;
 	try {
 		if (ledger_ready) {
 			std::ostringstream l;
@@ -915,7 +950,7 @@ static string run_fast_check(const petad::GraphData& gd, u64 graph_fp, u64 inter
 			  << ",\"build\":" << build_json() << ",\"snapshot\":" << snapshot_json(graph_fp, internal_edges)
 			  << ",\"ref\":{\"ok\":true,\"solve_s\":" << ref_solve_s << ",\"total_s\":" << ref_total_s << ",\"output_fingerprint\":\"" << petad::hex64(sol.output_fingerprint) << "\"}"
 			  << ",\"fast\":{\"status\":\"" << status << "\",\"identical\":" << (identical ? "true" : "false") << ",\"verified\":" << (verified ? "true" : "false")
-			  << ",\"total_s\":" << total_s << ",\"timeout_s\":" << timeout_s << ",\"memory_limit\":" << memory_limit << "," << mm.str()
+			  << ",\"total_s\":" << total_s << ",\"timeout_s\":" << timeout_s << ",\"memory_limit\":" << memory_limit << "," << bd.str() << "," << mm.str()
 			  << ",\"output_fingerprint\":" << (res.has_fast_fingerprint ? "\"" + petad::hex64(res.fast_fingerprint) + "\"" : string("null"))
 			  << ",\"worker\":" << wk.str() << ",\"copy_s\":" << res.copy_s << ",\"compare_s\":" << res.compare_s << ",\"shared_bytes\":" << res.shared_bytes
 			  << ",\"detail\":" << json_string(detail.substr(0, 600)) << ",\"report\":" << (report.empty() ? string("null") : json_string(report))
@@ -933,7 +968,7 @@ static string run_fast_check(const petad::GraphData& gd, u64 graph_fp, u64 inter
 		j << ",\"fast_check\":{\"identical\":" << (identical ? "true" : "false") << ",\"status\":\"" << status << "\",\"verified\":" << (verified ? "true" : "false")
 		  << ",\"total_s\":" << total_s << ",\"positions\":" << n << "," << mm.str();
 		if (!identical) j << ",\"diff\":" << json_string(detail.substr(0, 600));
-		j << ",\"timeout_s\":" << timeout_s << ",\"memory_limit\":" << memory_limit << ",\"worker\":" << wk.str()
+		j << ",\"timeout_s\":" << timeout_s << ",\"memory_limit\":" << memory_limit << "," << bd.str() << ",\"worker\":" << wk.str()
 		  << ",\"copy_s\":" << res.copy_s << ",\"compare_s\":" << res.compare_s << ",\"shared_bytes\":" << res.shared_bytes
 		  << ",\"breaker_open\":" << (g_checked.breaker_open ? "true" : "false") << ",\"consecutive_failures\":" << g_checked.consecutive_failures
 		  << ",\"report\":" << (report.empty() ? string("null") : json_string(report)) << ",\"graph_dump\":" << (graph_dump.empty() ? string("null") : json_string(graph_dump))
@@ -1025,7 +1060,7 @@ static string cmd_solve(bool compare) {
 	sol.solver = mode == SolveMode::Checked ? "ref" : mode_name(mode);
 	sol.valid = true;
 	if (mode == SolveMode::Checked)
-		compared = run_fast_check(gd, graph_fp, internal_edges, out.values_s + out.policy_s + out.ties_s, t_solved - t0);
+		compared = run_fast_check(gd, graph_fp, internal_edges, out.values_s + out.policy_s + out.ties_s, t_solved - t0, t0);
 	std::ostringstream r;
 	r << "{\"ok\":true,\"cmd\":\"solve\",\"solver\":\"" << mode_name(mode) << "\",\"source\":\"" << json_escape(st.source) << "\",\"restricted_positions\":" << out.restricted_positions
 	  << ",\"core_states\":[" << out.core_states[0] << "," << out.core_states[1] << "],\"propagated_edges\":" << out.propagation_edges
@@ -1235,9 +1270,10 @@ static string cmd_config() {
 	r << "{\"ok\":true,\"cmd\":\"config\",\"solver\":\"" << mode_name(g_solve_mode) << "\",\"threads\":" << g_threads
 	  << ",\"fast_timeout_s\":" << g_cfg.timeout_fixed_s << ",\"fast_timeout_min_s\":" << g_cfg.timeout_min_s << ",\"fast_timeout_factor\":" << g_cfg.timeout_factor
 	  << ",\"fast_memory_limit\":" << (g_cfg.memory_limit_auto ? string("\"auto\"") : std::to_string(g_cfg.memory_limit_bytes))
+	  << ",\"solve_budget_s\":" << g_cfg.solve_budget_s << ",\"solve_budget_reserve_s\":" << g_cfg.budget_reserve_s << ",\"min_check_s\":" << g_cfg.min_check_s
 	  << ",\"breaker_threshold\":" << g_cfg.breaker_threshold << ",\"retry_every\":" << g_cfg.retry_every
 	  << ",\"max_mismatch_reports\":" << g_cfg.max_mismatch_reports << ",\"max_graph_dumps\":" << g_cfg.max_graph_dumps << ",\"audit_every\":" << g_audit_every
-	  << ",\"test_hooks\":" << (g_cfg.test_hooks ? "true" : "false")
+	  << ",\"test_hooks\":" << (g_cfg.test_hooks ? "true" : "false") << ",\"test_trust_job\":" << (g_cfg.test_trust_job ? "true" : "false")
 	  << ",\"ledger\":{\"enabled\":" << (g_ledger.enabled() ? "true" : "false") << ",\"path\":" << json_string(g_ledger.enabled() ? g_ledger.path() : string())
 	  << ",\"label\":" << json_string(g_ledger.label()) << ",\"fast_solver\":" << json_string(g_ledger.fast_id()) << ",\"note\":" << json_string(g_ledger.resume_note()) << "}"
 	  << ",\"build\":" << build_json() << "}";
@@ -1256,12 +1292,19 @@ static void configure_from_environment() {
 	g_cfg.timeout_fixed_s = number("PETAD_FAST_TIMEOUT_S", 0);
 	const string mem = sys::getenv_str("PETAD_FAST_MEM_LIMIT_MB");
 	if (!mem.empty()) { g_cfg.memory_limit_auto = false; g_cfg.memory_limit_bytes = u64(number("PETAD_FAST_MEM_LIMIT_MB", 0)) << 20; }
+	g_cfg.solve_budget_s = number("PETAD_SOLVE_BUDGET_S", g_cfg.solve_budget_s);
 	g_cfg.breaker_threshold = u64(number("PETAD_FAST_BREAKER", double(g_cfg.breaker_threshold)));
 	g_cfg.retry_every = u64(number("PETAD_FAST_RETRY_EVERY", double(g_cfg.retry_every)));
 	g_cfg.max_mismatch_reports = u64(number("PETAD_MAX_MISMATCH_REPORTS", double(g_cfg.max_mismatch_reports)));
 	g_cfg.max_graph_dumps = u64(number("PETAD_MAX_GRAPH_DUMPS", double(g_cfg.max_graph_dumps)));
 	g_audit_every = u64(number("PETAD_AUDIT_EVERY", 0));
 	g_cfg.test_hooks = sys::getenv_str("PETAD_ENABLE_TEST_HOOKS") == "1";
+	g_cfg.test_trust_job = g_cfg.test_hooks && sys::getenv_str("PETAD_TEST_TRUST_JOB") == "1";
+	if (g_cfg.test_hooks) {
+		// 試験を短い時間で回すためだけの設定(本番では変えられない)。
+		g_cfg.budget_reserve_s = number("PETAD_TEST_BUDGET_RESERVE_S", g_cfg.budget_reserve_s);
+		g_cfg.min_check_s = number("PETAD_TEST_MIN_CHECK_S", g_cfg.min_check_s);
+	}
 	// 記録の置き場所。既定は exe のあるフォルダの petad_checked_log。PETAD_LEDGER_DIR=off で記録しない。
 	string dir = sys::getenv_str("PETAD_LEDGER_DIR");
 	if (dir.empty()) {
@@ -1400,6 +1443,17 @@ int main(int argc, char** argv) {
 					g_cfg.memory_limit_auto = false; g_cfg.memory_limit_bytes = u64(v) << 20;
 				}
 				out = "{\"ok\":true,\"cmd\":\"fast-memory-limit\",\"fast_memory_limit\":" + (g_cfg.memory_limit_auto ? string("\"auto\"") : std::to_string(g_cfg.memory_limit_bytes)) + "}";
+			}
+			else if (cmd == "solve-budget") {
+				// solve 1回に使ってよい秒数(ref + 高速版の検査 + 記録)。default = 1500、0 = 枠なし。
+				if (arg == "default") g_cfg.solve_budget_s = CheckedConfig().solve_budget_s;
+				else {
+					char* end = nullptr;
+					const double v = std::strtod(arg.c_str(), &end);
+					if (end == arg.c_str() || v < 0) throw std::runtime_error("solve-budget requires seconds (0 = no budget) or default");
+					g_cfg.solve_budget_s = v;
+				}
+				out = "{\"ok\":true,\"cmd\":\"solve-budget\",\"solve_budget_s\":" + std::to_string(g_cfg.solve_budget_s) + "}";
 			}
 			else if (cmd == "fast-check" && arg == "reset") {
 				g_checked.breaker_open = false; g_checked.consecutive_failures = 0; g_checked.skipped_since_open = 0;

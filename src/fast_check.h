@@ -111,9 +111,11 @@ inline const char* status_name(Status s) {
 
 struct Options {
 	double timeout_s = 600;
+	double deadline = 0;           // 0 より大きければ、os::monotonic_seconds() がこの時刻を過ぎる前に子を終わらせる（solve 全体の時間枠）
 	uint64_t memory_limit = 0;     // 子が自分で確保できる量の上限（共有メモリは含まない）。0 なら掛けない
 	size_t max_examples = 16;
 	std::string fault;             // 試験用。空でなければ子へ渡す（worker_main の説明を参照）
+	bool test_trust_unverified_limits = false; // 試験用（wine）: os::ChildOptions::test_trust_unverified_job
 };
 
 struct Result {
@@ -124,6 +126,10 @@ struct Result {
 	uint64_t worker_peak_memory = 0, shared_bytes = 0, memory_limit = 0;
 	long long exit_code = -1;
 	bool memory_limited = false;
+	bool contained = false;        // 子を囲い（Job / rlimit）に入れてから動かしたか
+	bool worker_started = false;   // 子プロセスが実際に動いたか
+	double timeout_used_s = 0;     // 実際に子へ与えた制限時間（deadline で短くなることがある）
+	bool deadline_limited = false; // deadline のために timeout_s より短くしたか
 	bool has_fast_fingerprint = false;
 	uint64_t fast_fingerprint = 0;
 	std::vector<std::pair<std::string, double>> worker_timings;
@@ -188,15 +194,32 @@ inline Result run_isolated(const GraphData& graph, const OutputArrays& ref, cons
 		res.copy_s = os::monotonic_seconds() - t0;
 
 		std::vector<std::string> args = {WORKER_FLAG, in_name, std::to_string(il.total), out_name, std::to_string(ol.total)};
-		if (!opt.fault.empty() && opt.fault != "spawn_fail") args.push_back(opt.fault);
+		if (!opt.fault.empty() && opt.fault != "spawn_fail" && opt.fault != "limit_fail") args.push_back(opt.fault);
 		os::ChildOptions co;
 		co.test_missing_exe = opt.fault == "spawn_fail";
-		co.timeout_s = opt.timeout_s; co.memory_limit = opt.memory_limit; co.shared_bytes = res.shared_bytes;
+		co.test_limit_failure = opt.fault == "limit_fail";
+		co.test_trust_unverified_job = opt.test_trust_unverified_limits;
+		// 制限時間は、グラフを写し終えたいまの時刻で決め直す（写しに時間が掛かった分だけ、子に与える時間を減らす）。
+		res.timeout_used_s = opt.timeout_s;
+		if (opt.deadline > 0) {
+			const double left = opt.deadline - os::monotonic_seconds();
+			if (left < res.timeout_used_s) { res.timeout_used_s = left; res.deadline_limited = true; }
+			if (res.timeout_used_s < 1) {
+				res.status = Status::Timeout;
+				res.timeout_used_s = 0;
+				res.detail = "no time was left for the fast worker after copying the graph; it was not started";
+				res.total_s = os::monotonic_seconds() - t0;
+				return res;
+			}
+		}
+		co.timeout_s = res.timeout_used_s; co.memory_limit = opt.memory_limit; co.shared_bytes = res.shared_bytes;
 		const os::ChildOutcome child = os::run_self(args, co);
 		res.worker_wall_s = child.seconds;
 		res.worker_peak_memory = child.peak_memory;
 		res.exit_code = child.exit_code;
 		res.memory_limited = child.memory_limited;
+		res.contained = child.contained;
+		res.worker_started = child.kind != os::ChildOutcome::SPAWN_FAILED;
 
 		// 子が書いたものは信用しない。ヘッダーは手元へ写してから調べる。配列の場所は親が自分で計算したものを使う。
 		OutHeader h;
@@ -215,7 +238,8 @@ inline Result run_isolated(const GraphData& graph, const OutputArrays& ref, cons
 			break;
 		case os::ChildOutcome::TIMED_OUT:
 			res.status = Status::Timeout;
-			res.detail = "fast worker did not finish within " + std::to_string((long long)opt.timeout_s) + " s and was terminated";
+			res.detail = "fast worker did not finish within " + std::to_string((long long)(res.timeout_used_s + 0.5)) + " s and was terminated"
+				+ (res.deadline_limited ? " (the time was shortened to keep the whole solve within its budget)" : "");
 			break;
 		case os::ChildOutcome::CRASHED:
 			res.status = Status::Crash;

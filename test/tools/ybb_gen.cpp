@@ -10,6 +10,8 @@
 //     check=0.3         王手になる手を優先して選ぶ割合（王手の循環を作るため）
 //     tie=10            評価値をこの幅に丸める（同点を増やす）
 //     cycles=0          「2手ずつ動かして元へ戻る」4局面の循環（千日手）を、この数だけ足す
+//     lean=0            1 なら、局面を文字列でなく 32 バイトの符号で持つ（約3割遅くなるが、メモリが局面あたり約 700 バイトから約 330 バイトに減る。
+//                       本番規模の 2,000 万局面超を作るため）。作られるデータは lean=0 と同じ
 //
 // 追加する局面は「既存局面から合法手1手で行ける局面」。その手が親の手のリストに無い場合も多いので、
 // 親の記録は変わらないのに親のグラフ上の手が leaf から内部手へ変わる（逆算で親を探す経路を通る）。
@@ -48,6 +50,7 @@ int tie_step = 10;
 std::unordered_map<Key, u32, KeyHash> by_key; // 後手番化した局面の key → entries の番号（削除済みは NONE）
 std::vector<Entry> entries;
 std::vector<u8> alive;
+bool lean = false;
 
 int uni(int lo, int hi) { return std::uniform_int_distribution<int>(lo, hi)(rng); }
 bool chance(double p) { return std::uniform_real_distribution<double>(0, 1)(rng) < p; }
@@ -71,6 +74,9 @@ s16 random_value() {
 	int r = int(v / tie_step) * tie_step;
 	return s16(std::max(-31000, std::min(31000, r)));
 }
+
+// 記録の局面の sfen（手数なし）。lean のときは符号から戻す。
+std::string entry_sfen(const Entry& e) { return e.sfen.empty() ? strip_ply(Position::sfen_unpack(e.packed)) : e.sfen; }
 
 // sfen の局面から、合法手を何手か選んで記録を作る。next_children には子の sfen を返す。
 bool make_entry(const std::string& sfen_no_ply, u16 ply, Entry& e, std::vector<std::pair<std::string, u16>>* children) {
@@ -114,6 +120,7 @@ bool add_position(const std::string& sfen_no_ply, u16 ply, std::vector<std::pair
 	Entry e;
 	if (!make_entry(sfen_no_ply, ply, e, children)) return false;
 	by_key[k] = u32(entries.size());
+	if (lean) { e.sfen.clear(); e.sfen.shrink_to_fit(); e.moves.shrink_to_fit(); }
 	entries.push_back(std::move(e));
 	alive.push_back(1);
 	return true;
@@ -125,7 +132,7 @@ bool add_child_of_random() {
 		const u32 i = u32(uni(0, int(entries.size()) - 1));
 		if (!alive[i]) continue;
 		Position pos; StateInfo si;
-		pos.set(entries[i].sfen + " " + std::to_string(entries[i].ply), &si);
+		pos.set(entry_sfen(entries[i]) + " " + std::to_string(entries[i].ply), &si);
 		std::vector<Move> legal;
 		for (auto m : MoveList<LEGAL_ALL>(pos)) legal.push_back(m);
 		if (legal.empty()) continue;
@@ -150,7 +157,7 @@ bool add_cycle() {
 		const u32 i = u32(uni(0, int(entries.size()) - 1));
 		if (!alive[i]) continue;
 		Position pos; StateInfo si;
-		pos.set(entries[i].sfen + " " + std::to_string(entries[i].ply), &si);
+		pos.set(entry_sfen(entries[i]) + " " + std::to_string(entries[i].ply), &si);
 		// 取らない・成らない・打たない手だけが、逆向きに戻せる。
 		auto reversible = [&](Move m) { return !m.is_drop() && !m.is_promote() && !pos.capture(m) && type_of(pos.moved_piece_before(m)) != PAWN
 			&& type_of(pos.moved_piece_before(m)) != LANCE && type_of(pos.moved_piece_before(m)) != KNIGHT; };
@@ -203,7 +210,7 @@ void modify_random() {
 		else if (kind == 3) e.ply = u16(e.ply % 500 + 1);                                                                  // ply だけ
 		else if (kind == 4) {                                                                                             // 手を足す
 			Entry fresh;
-			if (!make_entry(e.sfen, e.ply, fresh, nullptr)) continue;
+			if (!make_entry(entry_sfen(e), e.ply, fresh, nullptr)) continue;
 			for (const auto& m : fresh.moves)
 				if (std::find_if(e.moves.begin(), e.moves.end(), [&](const RawMove& x) { return x.move == m.move; }) == e.moves.end()) { e.moves.push_back(m); break; }
 		} else if (kind == 5) e.moves[size_t(uni(0, int(e.moves.size()) - 1))].depth ^= 1;                                  // depth だけ（petad は無視する）
@@ -257,9 +264,9 @@ bool write_ybb(const std::string& path, bool with_depth) {
 } // namespace
 
 int main(int argc, char** argv) {
-	if (argc < 2) { std::printf("usage: ybb_gen OUT_PREFIX [positions=N generations=G add=A delete=D modify=M seed=S depth=0|1 check=P tie=W]\n"); return 2; }
+	if (argc < 2) { std::printf("usage: ybb_gen OUT_PREFIX [positions=N generations=G add=A delete=D modify=M seed=S depth=0|1 check=P tie=W cycles=C lean=0|1]\n"); return 2; }
 	const std::string prefix = argv[1];
-	std::map<std::string, double> opt = {{"positions", 20000}, {"generations", 1}, {"add", 200}, {"delete", 50}, {"modify", 100}, {"seed", 1}, {"depth", 0}, {"check", 0.3}, {"tie", 10}, {"cycles", 0}};
+	std::map<std::string, double> opt = {{"positions", 20000}, {"generations", 1}, {"add", 200}, {"delete", 50}, {"modify", 100}, {"seed", 1}, {"depth", 0}, {"check", 0.3}, {"tie", 10}, {"cycles", 0}, {"lean", 0}};
 	for (int a = 2; a < argc; ++a) {
 		const std::string s = argv[a];
 		const auto eq = s.find('=');
@@ -272,6 +279,7 @@ int main(int argc, char** argv) {
 	p_check = opt["check"];
 	tie_step = std::max(1, int(opt["tie"]));
 	const size_t target = size_t(opt["positions"]);
+	lean = opt["lean"] != 0;
 
 	// 根: 平手の初期局面と、持ち駒が多く王手が掛かりやすい局面（王手の循環・千日手を出すため）。
 	const std::vector<std::string> roots = {
@@ -281,16 +289,37 @@ int main(int argc, char** argv) {
 		"ln1g1g1nl/1ks4r1/1pppp1bpp/p4pp2/9/P1P1P4/1P1PSPPPP/1BK1G2R1/LNSG3NL b -",
 		"7kl/6sg1/5pnpp/9/9/9/9/9/K8 b R2Gr2b3s3n3l15p",
 	};
-	std::vector<std::pair<std::string, u16>> frontier;
-	for (const auto& r : roots) frontier.emplace_back(r, u16(1));
-	while (entries.size() < target && !frontier.empty()) {
-		// 幅優先に近いが、ときどき深い側を選んで長い一本道も作る。
-		const size_t i = chance(0.3) ? frontier.size() - 1 - size_t(uni(0, int(std::min<size_t>(frontier.size(), 8)) - 1)) : size_t(uni(0, int(frontier.size()) - 1));
-		auto item = frontier[i];
-		frontier[i] = frontier.back(); frontier.pop_back();
-		std::vector<std::pair<std::string, u16>> children;
-		if (add_position(item.first, item.second, &children))
-			for (auto& c : children) frontier.push_back(std::move(c));
+	if (!lean) {
+		std::vector<std::pair<std::string, u16>> frontier;
+		for (const auto& r : roots) frontier.emplace_back(r, u16(1));
+		while (entries.size() < target && !frontier.empty()) {
+			// 幅優先に近いが、ときどき深い側を選んで長い一本道も作る。
+			const size_t i = chance(0.3) ? frontier.size() - 1 - size_t(uni(0, int(std::min<size_t>(frontier.size(), 8)) - 1)) : size_t(uni(0, int(frontier.size()) - 1));
+			auto item = frontier[i];
+			frontier[i] = frontier.back(); frontier.pop_back();
+			std::vector<std::pair<std::string, u16>> children;
+			if (add_position(item.first, item.second, &children))
+				for (auto& c : children) frontier.push_back(std::move(c));
+		}
+	} else {
+		// 同じ進め方で、待ち行列の局面を 32 バイトの符号で持つ。
+		struct Item { PackedSfen packed; u16 ply; };
+		auto pack = [](const std::string& sfen_no_ply, u16 ply) {
+			Position pos; StateInfo si;
+			pos.set(sfen_no_ply + " " + std::to_string(ply), &si);
+			Item it; pos.sfen_pack(it.packed); it.ply = ply;
+			return it;
+		};
+		std::vector<Item> frontier;
+		for (const auto& r : roots) frontier.push_back(pack(r, u16(1)));
+		while (entries.size() < target && !frontier.empty()) {
+			const size_t i = chance(0.3) ? frontier.size() - 1 - size_t(uni(0, int(std::min<size_t>(frontier.size(), 8)) - 1)) : size_t(uni(0, int(frontier.size()) - 1));
+			const Item item = frontier[i];
+			frontier[i] = frontier.back(); frontier.pop_back();
+			std::vector<std::pair<std::string, u16>> children;
+			if (add_position(strip_ply(Position::sfen_unpack(item.packed)), item.ply, &children))
+				for (auto& c : children) frontier.push_back(pack(c.first, c.second));
+		}
 	}
 	const int generations = int(opt["generations"]);
 	for (int g = 0; g < generations; ++g) {

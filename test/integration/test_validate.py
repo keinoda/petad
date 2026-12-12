@@ -4,7 +4,7 @@
 正しい候補を認定すること、そして「偽の合格」を出さないこと（応答の項目が無い・identical が false・出力が無い／違う・
 無応答・異常終了・oracle と不一致・検査の省略、のどれでも認定しないこと）を確かめる。
 
-  python3 test/integration/test_validate.py --linux-work WORK --work DIR [--only name,name]
+  python3 test/integration/test_validate.py --linux-work WORK --work DIR [--only name,name] [--jobs N]
 
   --linux-work  test/linux/build_linux.sh WORK release を済ませた作業フォルダ
 git に未コミットの変更がある間は、正しい候補でも「認定しない（終了コード 3）」になる（それが正しい動作）。
@@ -37,6 +37,14 @@ WRAPPED = [
     ("ready_ref", 1, "起動時の応答が ok・方式 checked"),
     ("faults_identical", 1, "判定が crash"),
     ("stale_write", 1, "失敗した apply の後は書き出せない"),
+    ("no_memory_limit", 1, "メモリ上限つきの囲い"),
+    ("not_contained", 1, "メモリ上限つきの囲い"),
+    ("limit_fail_ran", 1, "メモリ上限を掛けられないときは、子を動かさない"),
+    ("budget_too_large", 1, "solve の時間枠が GUI の待機制限"),
+    ("budget_limited", 1, "時間枠のために削られていない"),
+    ("no_budget_fields", 1, "solve の時間枠が GUI の待機制限"),
+    ("budget_overrun", 1, "時間枠 budget_clip"),
+    ("budget_no_skip", 1, "時間枠 budget_skip"),
 ]
 
 
@@ -50,6 +58,7 @@ def main():
     ap.add_argument("--linux-work", required=True)
     ap.add_argument("--work", required=True)
     ap.add_argument("--only", default="")
+    ap.add_argument("--jobs", type=int, default=1, help="同時に走らせる場面の数（場面ごとに作業フォルダは別）")
     a = ap.parse_args()
     lw = Path(a.linux_work).resolve()
     work = Path(a.work).resolve()
@@ -75,9 +84,16 @@ def main():
 
     results = []
 
-    def run(name, extra, expect_code, expect_fail=None, builder_path=builder, timeout=1800):
+    import concurrent.futures
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, a.jobs))
+    pending = []
+
+    def run(name, extra, expect_code, expect_fail=None, builder_path=builder, timeout=3600):
         if only and name not in only:
             return
+        pending.append(pool.submit(run_now, name, extra, expect_code, expect_fail, builder_path, timeout))
+
+    def run_now(name, extra, expect_code, expect_fail, builder_path, timeout):
         out = work / "runs" / name
         out.mkdir(parents=True)
         cmd = base + ["--work", str(out), "--builder", str(builder_path)] + extra
@@ -128,6 +144,8 @@ def main():
     run("skip_oracle", ["--skip-oracle"], 3)
     run("skip_production", ["--skip-production"], 3)
     run("skip_faults", ["--skip-faults"], 3)
+    # GUI の待機制限が solve の時間枠（1,500 秒）より短い環境では、認定しない。
+    run("gui_limit_shorter_than_budget", ["--gui-command-limit", "1000"], 1, "solve の時間枠が GUI の待機制限")
 
     # oracle が違うバイト列を出す（= 候補の出力が oracle と一致しない）。
     bad_oracle = work / "bad_oracle.py"
@@ -176,6 +194,9 @@ chmod +x "$1"
 """)
     run("wrapper_control", [], good_code, builder_path=wrapper_builder)
 
+    for f in pending:
+        f.result()
+    pool.shutdown()
     inputs_after = {p.name: (p.stat().st_size, p.stat().st_mtime_ns) for p in (work / "backup").iterdir()}
     untouched = inputs_before == inputs_after
     print(f"{'PASS' if untouched else 'FAIL'}  input snapshots were not modified and nothing was added to the backup folder")
