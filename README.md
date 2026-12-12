@@ -45,11 +45,12 @@ python3 test/e2e/run.py --petad "$WORK/bin/petad_release" --oracle "$WORK/bin/or
 手で動かすには、小さな入力を作って命令を送ります。
 
 ```bash
-python3 test/e2e/ybb.py test/e2e/fixtures/opening.txt /tmp/a.ybb
-printf 'load /tmp/a.ybb\nsolve\nwrite /tmp/out.ybb\nquit\n' | "$WORK/bin/petad_release"
+python3 test/e2e/ybb.py test/e2e/fixtures/opening.txt "$WORK/a.ybb"
+rm -f "$WORK/out.ybb"   # write は既にあるファイルに上書きしない
+printf 'load %s\nsolve\nwrite %s\nquit\n' "$WORK/a.ybb" "$WORK/out.ybb" | "$WORK/bin/petad_release"
 ```
 
-起動直後の1行と、命令ごとの1行の JSON が出ます。`/tmp/out.ybb` が、同じ入力に対する `makebook peta_shock` の出力と同じバイト列になります。記録は、既定では実行ファイルと同じフォルダーの `petad_checked_log/` に書かれます。
+起動直後の1行と、命令ごとの1行の JSON が出ます。`$WORK/out.ybb` が、同じ入力に対する `makebook peta_shock` の出力と同じバイト列になります。記録は、既定では実行ファイルと同じフォルダーの `petad_checked_log/` に書かれます。
 
 ## 方式
 
@@ -117,7 +118,7 @@ git clone https://github.com/yaneurao/YaneuraOu.git "$YOSC/upstream/YaneuraOu"
 git -C "$YOSC/upstream/YaneuraOu" checkout --detach 0f421391ae311df9df57dcfcb2b4a78a1972bdf8
 
 # oracle（YO-MATERIAL.exe）と、petad がリンクするオブジェクト（obj-material128）を作る
-make -C "$YOSC/upstream/YaneuraOu/source" -j normal YANEURAOU_EDITION=YANEURAOU_ENGINE_MATERIAL MATERIAL_LEVEL=1 \
+make -C "$YOSC/upstream/YaneuraOu/source" -j"$(nproc)" normal YANEURAOU_EDITION=YANEURAOU_ENGINE_MATERIAL MATERIAL_LEVEL=1 \
     TARGET_CPU=AVX2 COMPILER=clang++ OBJDIR=../obj-material128 TARGET=../YO-MATERIAL.exe EXTRA_CPPFLAGS=-DHASH_KEY_BITS=128
 
 # petad のリポジトリの直下で
@@ -235,6 +236,7 @@ scripts\validate_full.cmd
 Copyright (C) 2026 478 (shuhei-kc)
 
 GNU General Public License version 3 以降（[LICENSE](LICENSE)。SPDX: `GPL-3.0-or-later`）で配布します。無保証です。
+「以降」は、このリポジトリで書いたコードについての選択です。やねうら王から移植した部分（`src/petad.cpp` と `src/solve_pipeline.h` の一部）は、やねうら王のライセンス（GPL v3）に従います。やねうら王とリンクしてビルドした実行ファイルは、全体として GPL v3 で配布します。
 
 petad は[やねうら王](https://github.com/yaneurao/YaneuraOu)（GPL v3）のソースを取り込んでビルドし、そのオブジェクトとリンクします。`solver/upstream/peta_shock_solver.h` は、やねうら王のファイルをそのまま写したものです。`src/petad.cpp` と `src/solve_pipeline.h` の読み込み・変換・解く手順・書き出しは、やねうら王の `makebook2025.cpp` の処理を、意味を変えずに移植したものです。`src/fingerprint.h` のハッシュは xxHash（BSD 2-Clause）のアルゴリズムです。著作権表示とライセンスの詳細は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) にあります。
 

@@ -3,7 +3,9 @@
 //
 // このファイルは、やねうら王 (https://github.com/yaneurao/YaneuraOu、GPL v3) の source/book/makebook2025.cpp
 // (commit 0f421391ae311df9df57dcfcb2b4a78a1972bdf8) の PetaShock の処理を移植・改変したものを含む。
-// 移植 2026-10-27、変更 2026-11-04・2026-12-08・2026-12-12・2026-12-13。表示の全体は THIRD_PARTY_NOTICES.md。
+// 移植 2026-10-27、変更 2026-11-04・2026-12-08・2026-12-12・2026-12-13。
+// 移植した部分の著作権はやねうら王の作者 (yaneurao 氏と貢献者) にあり、やねうら王のライセンス (GPL v3) に従う。
+// 表示の全体は THIRD_PARTY_NOTICES.md。
 //
 // petad: 常駐して完成snapshotの差分だけグラフを更新し、upstreamと同じペタショック定跡を書き出す。
 // 正しさの基準は upstream.lock のYaneuraOuによる `makebook peta_shock S.ybb out.ybb` の出力とのbyte一致。
