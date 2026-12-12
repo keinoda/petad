@@ -29,3 +29,5 @@ oracle との全量一致の記録は 2026-10-27 のもの（docs/reports/petad-
 | リポジトリ内 | 出どころ |
 |---|---|
 | src/petad_fast_solver.h | Fable 5.2 の3回目（2026-12-08）の候補 r3-bold-2 をそのまま（`solver/fast/candidates/r3-bold-2.h` と同じ）。選定の根拠は docs/fast-solver.md |
+| src/platform.h、fast_check.h、output_compare.h、fingerprint.h、graph_io.h、ledger.h、build_info.h、packed_sfen_check.h | 2026-12-12 の checked 方式の改良で新しく書いたもの（docs/reports/checked-hardening-20261212.md）。src/petad.cpp は 11-04 版に、この改良の変更を加えたもの。Ref の solve の手順（solve_pipeline.h の solve_reference）と solver/upstream は変えていない |
+| test/fast_check_test、test/graph_replay、test/integration、test/linux、test/tools、scripts/fast_migration_report.py、scripts/build_defines.sh | 同じ改良で加えた試験と道具 |

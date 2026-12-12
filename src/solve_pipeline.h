@@ -14,6 +14,8 @@
 #include <utility>
 #include <vector>
 
+#include "output_compare.h"
+
 namespace petad {
 
 using Index = uint32_t;
@@ -179,16 +181,22 @@ void solve_reference(const Graph& graph, SolveOutput& out) { detail::solve_upstr
 template<template<class> class SolverT, class Graph>
 void solve_safe(const Graph& graph, SolveOutput& out) { detail::solve_upstream<false, SolverT>(graph, out); }
 
-// 2つの結果の出力配列が同じか。違えば最初の食い違いを説明する文字列を返す（同じなら空）。
+inline OutputArrays output_arrays(const SolveOutput& o) {
+	OutputArrays a;
+	a.selected = o.selected.data(); a.keep_ties = o.keep_ties.data(); a.vd_value = o.vd_value.data(); a.vd_depth = o.vd_depth.data();
+	a.sizes[FIELD_SELECTED] = o.selected.size(); a.sizes[FIELD_KEEP_TIES] = o.keep_ties.size();
+	a.sizes[FIELD_VD_VALUE] = o.vd_value.size(); a.sizes[FIELD_VD_DEPTH] = o.vd_depth.size();
+	return a;
+}
+
+// 2つの結果の出力4配列を、大きさと全要素について比べる（a が基準。局面数は a.selected の要素数）。
+inline OutputDiff diff_outputs(const SolveOutput& a, const SolveOutput& b, size_t max_examples = 16) {
+	return compare_output_arrays(a.selected.size(), output_arrays(a), output_arrays(b), max_examples);
+}
+
+// 同じなら空、違えば食い違いの要約（最初の食い違いと、項目ごとの件数）を返す。
 inline std::string compare_outputs(const SolveOutput& a, const SolveOutput& b) {
-	if (a.selected.size() != b.selected.size()) return "size differs";
-	for (size_t p = 0; p < a.selected.size(); ++p) {
-		if (a.selected[p] != b.selected[p]) return "selected differs at " + std::to_string(p);
-		if (a.keep_ties[p] != b.keep_ties[p]) return "keep_ties differs at " + std::to_string(p);
-		if (a.vd_value[p] != b.vd_value[p]) return "vd_value differs at " + std::to_string(p);
-		if (a.vd_depth[p] != b.vd_depth[p]) return "vd_depth differs at " + std::to_string(p);
-	}
-	return {};
+	return describe_output_diff(diff_outputs(a, b), "a", "b");
 }
 
 } // namespace petad

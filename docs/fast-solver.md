@@ -47,5 +47,6 @@
 petad は起動時の solve 方式をビルド時に決める（`DEFAULT_SOLVER=Ref|Fast|Checked build_dev.sh OUT.exe`）。GUI は方式を指定しない。
 
 1. SHOGI で全量検証（oracle・本番 petad・dev の ref/fast/checked・apply の経路が全部一致すること）。
-2. `DEFAULT_SOLVER=Checked` で本番に入れる。書き出しは ref の結果のままで、fast の一致は応答の `fast_check` に残る（GUI の READY.json の phases.solve）。食い違っても失敗にはしない。
-3. book1/book2/book3 の各世代で `fast_check.identical` が続けて true なら、`DEFAULT_SOLVER=Fast` に切り替える。
+2. `DEFAULT_SOLVER=Checked` で本番に入れる。書き出しは ref の結果のままで、fast の一致は応答の `fast_check` と、世代ごとの記録（`petad_checked_log`）に残る。食い違っても失敗にはしない。
+   2026-12-12 から、fast は別プロセスで走る（fast に何が起きても ref の結果と常駐に波及しない）。仕組み・設定・入れ方・戻し方は `docs/checked-solver.md`。
+3. book1/book2/book3 の各世代の記録が `docs/checked-solver.md` §11 の基準を満たしたら、`DEFAULT_SOLVER=Fast` への切り替えを検討する。自動では切り替わらない（判定は `scripts/fast_migration_report.py`、切り替えは人が別の exe を検証して配備する）。

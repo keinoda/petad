@@ -1,57 +1,78 @@
-"""SHOGI で、petad_dev の出力が oracle とバイト一致するかを全量で確かめる。
+"""SHOGI で、本番用の候補 exe（起動時 checked の petad）そのものを全量で検証し、合格したときだけ「認定」する。
 本番の GUI・常駐 petad・runtime/petad・配備先には触らない。採掘を止めているとき（メモリに余裕があるとき）に使う。
 
-  python scripts\\validate_on_shogi.py [--snapshot PATH] [--previous PATH] [--fast HEADER ...] [--skip-oracle] [--skip-production]
+  python scripts\\validate_on_shogi.py [--snapshot PATH] [--previous PATH] [--work DIR] [--fast-header HEADER]
   （SHOGI では scripts\\validate_on_shogi.cmd をダブルクリックしてもよい）
 
+考え方:
+  - 検証するのは、最初にビルドした候補 exe（petad_checked.exe）1個だけ。すべての実行にその exe を使い、
+    最後にもう一度 SHA-256 を取って、検証の間に変わっていないことを確かめる。検証していない exe は作らない。
+  - 合格の条件はすべて「必須の検査」として表にする。項目が応答に無い・出力ファイルが無い・命令が失敗した・
+    応答が来ない・プロセスが異常終了した、はすべて不合格。
+  - 検査を1つでも省略したら（--skip-* や --allow-dirty）、不合格が無くても認定しない。
+  - 本番の petad.exe は、作業フォルダへ写したものを動かす（本番の場所では何も実行しない・書かない）。
+  - 記録（petad_checked_log）は作業フォルダの中へ書かせる（本番の記録と混ざらない）。
+
 手順:
- 1. 空きメモリと空きディスクを確かめる（足りなければ何もしない）。
- 2. build_dev.sh で petad_dev（src/petad_fast_solver.h 入り）と、--fast ごとの別候補をビルドする。
- 3. 直近の完成 snapshot と、その1つ前を作業フォルダへ写す（backup は入れ替わるので先に写す）。
+ 1. 空きメモリ・空きディスク・git の状態を確かめる。
+ 2. 候補 petad_checked.exe をビルドする（build_dev.sh。起動時 checked）。SHA-256 を控える。
+ 3. 直近の完成 snapshot と、その1つ前を作業フォルダへ写す（元は読むだけ）。
  4. oracle（YO-MATERIAL.exe makebook peta_shock）で直近の全量を作る。
- 5. 本番の petad.exe で load→solve→write（今の本番が oracle と一致しているかの確認）。
- 6. petad_dev を1つ起動し、直近を load して ref→write、fast（solve-compare）→write、checked→write。
- 7. petad_dev をもう1つ起動し、1つ前を load→fast で solve→直近を apply→solve-compare→write（GUI と同じ差分の経路）。
- 8. --fast ごとに load→fast（solve-compare）→write。
- 9. すべての出力の SHA-256 を oracle と比べ、report.json と report.md を書く。
-10. 全部一致したら、本番用の候補 petad_checked.exe（起動時 checked）と petad_fast.exe（起動時 fast）を
-    作業フォルダにビルドしておく（配備はしない）。
+ 5. 本番の petad.exe（写し）で load→solve→write（今の本番が oracle と一致しているかの確認）。
+ 6. 候補で load→solve（checked）→write、ref→write、fast（solve-compare）→write。
+ 7. 候補で、1つ前を load→solve→直近を apply→verify-graph→check-retro→solve（checked）→write（GUI と同じ差分の経路）。
+ 8. 候補で故障の試験（高速版の子プロセスに食い違い・異常終了・無応答・例外・メモリの使いすぎを起こさせ、
+    それでも solve が成功し、書き出しが oracle と一致することを確かめる）。壊れた snapshot の後に書き出せないことも確かめる。
+ 9. すべての出力の SHA-256 を oracle と比べ、必須の検査の表を作り、report.json / report.md と
+    CERTIFIED.json（全部合格・省略なし）または NOT_CERTIFIED.json を書く。
+    不合格なら候補 exe の名前を REJECTED_... に変える（誤って配備しないため）。
+
+終了コード: 0 = 認定 / 1 = 不合格あり / 3 = 不合格は無いが検査を省略したので認定しない / 2 = 始められなかった。
+配備はしない。認定された exe を本番へ置く手順は docs/checked-solver.md。
 """
 
 import argparse
-import ctypes
 import datetime
 import hashlib
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-YOSC = Path(os.environ.get("YOSC") or r"C:\path\to\YOSC")
-BACKUP = YOSC / "runtime" / "gui" / "book" / "backup"
-ORACLE = YOSC / "runtime" / "material128" / "YO-MATERIAL.exe"
-PRODUCTION = YOSC / "runtime" / "petad" / "petad.exe"
-BASH = Path(r"C:\msys64\usr\bin\bash.exe")
-BELOW = subprocess.BELOW_NORMAL_PRIORITY_CLASS
+WINDOWS = os.name == "nt"
+BELOW = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
+CANDIDATE_NAME = "petad_checked.exe"
 
-
-class MemoryStatus(ctypes.Structure):
-    _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong), ("ullTotalPhys", ctypes.c_ulonglong),
-                ("ullAvailPhys", ctypes.c_ulonglong), ("ullTotalPageFile", ctypes.c_ulonglong),
-                ("ullAvailPageFile", ctypes.c_ulonglong), ("ullTotalVirtual", ctypes.c_ulonglong),
-                ("ullAvailVirtual", ctypes.c_ulonglong), ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+# 故障の試験: (故障, 期待する判定)。alloc はメモリ上限が実際に効くことも見る。
+FAULT_CASES = [("mismatch_one", "mismatch"), ("crash", "crash"), ("hang", "timeout"), ("throw", "fast_error"), ("alloc", "out_of_memory")]
+FAULT_TIMEOUT_S = 20
+FAULT_MEMORY_LIMIT_MB = 1024
 
 
 def free_memory_gb():
-    m = MemoryStatus()
-    m.dwLength = ctypes.sizeof(m)
-    ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
-    return m.ullAvailPhys / 2**30
+    if WINDOWS:
+        import ctypes
+
+        class MemoryStatus(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong), ("ullTotalPhys", ctypes.c_ulonglong),
+                        ("ullAvailPhys", ctypes.c_ulonglong), ("ullTotalPageFile", ctypes.c_ulonglong),
+                        ("ullAvailPageFile", ctypes.c_ulonglong), ("ullTotalVirtual", ctypes.c_ulonglong),
+                        ("ullAvailVirtual", ctypes.c_ulonglong), ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+        m = MemoryStatus()
+        m.dwLength = ctypes.sizeof(m)
+        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
+        return m.ullAvailPhys / 2**30
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        if line.startswith("MemAvailable:"):
+            return int(line.split()[1]) / 2**20
+    return 0.0
 
 
 def sha256(path):
@@ -66,188 +87,536 @@ def log(msg):
     print(f"[{datetime.datetime.now():%H:%M:%S}] {msg}", flush=True)
 
 
-def recent_snapshots():
-    files = sorted((p for p in BACKUP.glob("book_miner-*.ybb") if re.fullmatch(r"book_miner-\d{14}_\d+\.ybb", p.name)), key=lambda p: p.name)
+def stop(msg):
+    """検証を始められない。何も認定しない。"""
+    print(msg, flush=True)
+    sys.exit(2)
+
+
+def recent_snapshots(backup):
+    files = sorted((p for p in backup.glob("book_miner-*.ybb") if re.fullmatch(r"book_miner-\d{14}_\d+\.ybb", p.name)), key=lambda p: p.name)
     if len(files) < 2:
-        sys.exit(f"完成 snapshot が2つ以上見つからない: {BACKUP}")
+        stop(f"完成 snapshot が2つ以上見つからない: {backup}")
     return files[-1], files[-2]
 
 
 def msys(path):
     p = str(Path(path).resolve()).replace("\\", "/")
-    return "/" + p[0].lower() + p[2:]
+    return "/" + p[0].lower() + p[2:] if WINDOWS else p
 
 
-def build(out, fast=None, default_solver="Ref"):
-    cmd = f"DEFAULT_SOLVER={default_solver} {msys(REPO / 'build_dev.sh')} {msys(out)}" + (f" {msys(fast)}" if fast else "")
-    log(f"build {out.name}（起動時の方式 {default_solver}）")
-    r = subprocess.run([str(BASH), "-lc", cmd], capture_output=True, text=True)
-    if r.returncode:
-        sys.exit(f"ビルド失敗 {out.name}:\n{r.stdout[-3000:]}\n{r.stderr[-3000:]}")
+def copy_stable(src, dst):
+    """src を dst へ写す。写している間に src が変わっていたら（大きさ・更新時刻）失敗。src へは書かない。"""
+    before = src.stat()
+    shutil.copyfile(src, dst)
+    shutil.copymode(src, dst)
+    after = src.stat()
+    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns) or dst.stat().st_size != after.st_size:
+        stop(f"写している間に元のファイルが変わった: {src}")
 
 
-def drive(exe, commands):
-    """petad へ命令を順に送り、各応答 JSON を返す。失敗したらそこで止める。"""
-    p = subprocess.Popen([str(exe)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, creationflags=BELOW)
-    json.loads(p.stdout.readline())
-    results = []
-    try:
-        for c in commands:
-            log(f"  {exe.name}> {c}")
-            p.stdin.write(c + "\n")
-            p.stdin.flush()
-            line = p.stdout.readline()
-            r = json.loads(line) if line else {"ok": False, "error": "no response"}
-            r["_command"] = c
-            results.append(r)
-            if not r.get("ok"):
-                log(f"  失敗: {r}")
-                break
-    finally:
+class Petad:
+    """petad を1つ動かす。応答が時間内に来なければ強制終了して、その事実を記録する。"""
+
+    def __init__(self, exe, env, cwd):
+        self.exe = exe
+        full_env = dict(os.environ)
+        full_env.update(env)
+        self.p = subprocess.Popen([str(exe)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd=str(cwd), env=full_env, creationflags=BELOW)
+        self.q = queue.Queue()
+        threading.Thread(target=self._read, daemon=True).start()
+        self.dead = None  # 異常の説明（応答なし・異常終了）
+
+    def _read(self):
         try:
-            p.stdin.write("quit\n")
-            p.stdin.close()
+            for raw in self.p.stdout:
+                self.q.put(raw)
+        finally:
+            self.q.put(None)
+
+    def response(self, command, timeout):
+        if self.dead:
+            return {"ok": False, "error": self.dead, "_dead": True}
+        try:
+            raw = self.q.get(timeout=timeout)
+        except queue.Empty:
+            self.p.kill()
+            self.p.wait()
+            self.dead = f"no response to {command!r} within {timeout:.0f}s; the process was killed (hang)"
+            return {"ok": False, "error": self.dead, "_dead": True}
+        if raw is None:
+            self.dead = f"the process exited with code {self.p.wait()} instead of answering {command!r}"
+            return {"ok": False, "error": self.dead, "_dead": True}
+        try:
+            r = json.loads(raw.decode("utf-8", errors="replace"))
+            if not isinstance(r, dict):
+                raise ValueError("not an object")
+            return r
+        except ValueError as e:
+            return {"ok": False, "error": f"response is not JSON ({e}): {raw[:200]!r}"}
+
+    def command(self, command, timeout):
+        if self.dead:
+            return {"ok": False, "error": self.dead, "_dead": True}
+        try:
+            self.p.stdin.write((command + "\n").encode("utf-8"))
+            self.p.stdin.flush()
+        except OSError as e:
+            self.dead = f"cannot send {command!r}: {e}"
+            return {"ok": False, "error": self.dead, "_dead": True}
+        return self.response(command, timeout)
+
+    def quit(self, timeout=300):
+        """quit を送って終了コードを返す。終わらなければ強制終了して None。"""
+        if self.dead:
+            return None
+        try:
+            self.p.stdin.write(b"quit\n")
+            self.p.stdin.close()
         except OSError:
             pass
-        p.wait()
-    return results
+        try:
+            return self.p.wait(timeout)
+        except subprocess.TimeoutExpired:
+            self.p.kill()
+            self.p.wait()
+            self.dead = "the process did not exit after quit; it was killed"
+            return None
 
 
-def run_oracle(work, name_in, name_out, threads):
+class Validation:
+    def __init__(self, args, work):
+        self.args = args
+        self.work = work
+        self.checks = []    # {"name", "status": PASS|FAIL|SKIPPED, "detail"}
+        self.runs = {}      # 実行名 → 応答の並び
+        self.sha = {}       # 出力名 → SHA-256
+        self.skipped = []   # 省略した検査の説明
+        self.env = {"PETAD_LEDGER_DIR": str(work / "petad_checked_log"), "PETAD_LABEL": "validate"}
+
+    def check(self, name, ok, detail=""):
+        self.checks.append({"name": name, "status": "PASS" if ok else "FAIL", "detail": "" if ok else str(detail)[:500]})
+        if not ok:
+            log(f"  不合格: {name} {str(detail)[:300]}")
+        return bool(ok)
+
+    def skip(self, name, why):
+        self.checks.append({"name": name, "status": "SKIPPED", "detail": why})
+        self.skipped.append(f"{name}: {why}")
+
+    def get(self, response, *keys):
+        """応答から入れ子の項目を取る。無ければ None（= 検査は不合格になる）。"""
+        v = response
+        for k in keys:
+            if not isinstance(v, dict) or k not in v:
+                return None
+            v = v[k]
+        return v
+
+    def run(self, name, exe, commands, env=None):
+        """commands = [(命令, 制限秒)]。命令の中の {out:NAME} は作業フォルダの NAME.ybb に置き換える。
+        失敗した命令があっても止めない（後の検査で不合格になる）。ただしプロセスが死んだらそこで終わる。"""
+        log(f"実行 {name}（{Path(exe).name}）")
+        full_env = dict(self.env)
+        full_env.update(env or {})
+        try:
+            p = Petad(exe, full_env, self.work)
+        except OSError as e:
+            self.runs[name] = [{"_command": "(startup)", "ok": False, "error": f"cannot start {exe}: {e}"}]
+            self.check(f"{name}: プロセスが正常に終了した（終了コード 0・無応答なし）", False, f"cannot start {exe}: {e}")
+            return self.runs[name]
+        results = [dict(p.response("(startup)", 600), _command="(startup)")]
+        for command, timeout in commands:
+            m = re.search(r"\{out:([A-Za-z0-9_]+)\}", command)
+            if m:
+                command = command.replace(m.group(0), str(self.work / (m.group(1) + ".ybb")))
+            log(f"  {Path(exe).name}> {command}")
+            t = time.monotonic()
+            r = p.command(command, timeout)
+            r["_command"] = command
+            r["_seconds"] = round(time.monotonic() - t, 2)
+            if m:
+                r["_output"] = m.group(1)
+            results.append(r)
+            if r.get("_dead"):
+                break
+        code = p.quit()
+        results.append({"_command": "(quit)", "ok": code == 0, "exit_code": code, "error": p.dead or ""})
+        self.runs[name] = results
+        self.check(f"{name}: プロセスが正常に終了した（終了コード 0・無応答なし）", code == 0 and not p.dead, p.dead or f"exit code {code}")
+        return results
+
+    def find(self, results, word, nth=0):
+        """命令の先頭の語が word の応答のうち nth 番目。無ければ空（= それを見る検査は不合格になる）。"""
+        hits = [r for r in results if r.get("_command", "").split(" ")[0] == word]
+        return hits[nth] if len(hits) > nth else {}
+
+    def output_matches(self, name, key, oracle_sha):
+        """出力ファイルがあり、SHA-256 が oracle と同じ。"""
+        path = self.work / (key + ".ybb")
+        if not self.check(f"{name}: 出力ファイル {key}.ybb がある", path.is_file() and path.stat().st_size > 0, f"{path} が無い"):
+            return False
+        self.sha[key] = sha256(path)
+        if oracle_sha is None:
+            self.skip(f"{name}: {key}.ybb の SHA-256 が oracle と一致", "oracle を省略した")
+            return False
+        ok = self.check(f"{name}: {key}.ybb の SHA-256 が oracle と一致", self.sha[key] == oracle_sha, f"{self.sha[key]} != oracle {oracle_sha}")
+        if ok and not self.args.keep_outputs:
+            path.unlink()  # 一致を確かめた出力は消す（1つが snapshot より大きい）
+        return ok
+
+    def checked_solve_ok(self, name, r):
+        """checked の solve の応答: 成功していて、高速版との突き合わせが全局面で行われ、差が無い。項目が無ければ不合格。"""
+        g = lambda *k: self.get(r, *k)  # noqa: E731
+        self.check(f"{name}: solve が成功し、方式が checked", r.get("ok") is True and r.get("solver") == "checked", json.dumps({k: r.get(k) for k in ("ok", "solver", "error")}))
+        self.check(f"{name}: fast_check.identical が true", g("fast_check", "identical") is True, f"identical={g('fast_check', 'identical')!r} status={g('fast_check', 'status')!r} diff={g('fast_check', 'diff')!r}")
+        self.check(f"{name}: fast_check.status が identical で verified", g("fast_check", "status") == "identical" and g("fast_check", "verified") is True, g("fast_check", "status"))
+        positions = r.get("positions")
+        self.check(f"{name}: 全局面を突き合わせた（compared_positions == positions）",
+                   isinstance(positions, int) and positions > 0 and g("fast_check", "compared_positions") == positions and g("fast_check", "positions") == positions,
+                   f"positions={positions!r} compared={g('fast_check', 'compared_positions')!r}")
+        self.check(f"{name}: 食い違い 0・配列の大きさも一致",
+                   g("fast_check", "mismatched_positions") == 0 and g("fast_check", "size_mismatch") is False
+                   and g("fast_check", "mismatch_by_field") == {"selected": 0, "keep_ties": 0, "vd_value": 0, "vd_depth": 0},
+                   json.dumps(g("fast_check", "mismatch_by_field")))
+        self.check(f"{name}: 記録（ledger）に書けた", g("fast_check", "ledger", "ok") is True, g("fast_check", "ledger"))
+
+    def write_ok(self, name, r, solve):
+        self.check(f"{name}: write が成功し、ref の結果・同じ世代を書いた",
+                   r.get("ok") is True and r.get("solver") == "ref" and r.get("generation") is not None and r.get("generation") == solve.get("generation")
+                   and r.get("output_fingerprint") == solve.get("output_fingerprint"),
+                   json.dumps({k: r.get(k) for k in ("ok", "solver", "generation", "output_fingerprint", "error")}))
+
+
+def build_candidate(args, out):
+    env = dict(os.environ)
+    env["DEFAULT_SOLVER"] = "Checked"
+    if args.builder:
+        cmd = [str(args.builder), str(out)] + ([str(args.fast_header)] if args.fast_header else [])
+    else:
+        line = f"DEFAULT_SOLVER=Checked {msys(REPO / 'build_dev.sh')} {msys(out)}" + (f" {msys(args.fast_header)}" if args.fast_header else "")
+        cmd = [str(args.bash), "-lc", line]
+    log(f"候補をビルド: {out.name}（起動時の方式 checked）")
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=args.build_timeout, errors="replace")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        stop(f"ビルドを実行できなかった: {e}")
+    if r.returncode or not out.is_file():
+        stop(f"ビルド失敗 {out.name}:\n{r.stdout[-3000:]}\n{r.stderr[-3000:]}")
+
+
+def run_oracle(args, work, name_in, name_out):
     commands = (f"usi\nsetoption name BookDir value {work.as_posix()}\n"
                 "setoption name BookFile value no_book\nsetoption name FlippedBook value true\n"
                 "setoption name USI_Hash value 1\nsetoption name Threads value 1\n"
-                f"makebook peta_shock {name_in} {name_out} threads {threads}\nquit\n")
-    log("oracle makebook peta_shock（10分ほど）")
+                f"makebook peta_shock {name_in} {name_out} threads {args.oracle_threads}\nquit\n")
+    log("oracle makebook peta_shock（本番の規模で10分ほど）")
     t = time.monotonic()
     with open(work / "oracle.log", "wb") as f:
-        r = subprocess.run([str(ORACLE)], cwd=work, input=commands.encode(), stdout=f, stderr=subprocess.STDOUT, creationflags=BELOW)
-    if r.returncode or not (work / name_out).exists():
-        sys.exit(f"oracle が失敗した。{work / 'oracle.log'} を見ること。")
-    return time.monotonic() - t
+        try:
+            r = subprocess.run([str(args.oracle)], cwd=work, input=commands.encode(), stdout=f, stderr=subprocess.STDOUT, creationflags=BELOW, timeout=args.oracle_timeout)
+        except subprocess.TimeoutExpired:
+            return None, f"oracle が {args.oracle_timeout} 秒で終わらなかった"
+        except OSError as e:
+            return None, f"oracle を起動できない: {e}"
+    if r.returncode or not (work / name_out).is_file():
+        return None, f"oracle が失敗した（終了コード {r.returncode}）。{work / 'oracle.log'} を見ること。"
+    return time.monotonic() - t, ""
+
+
+def git_state():
+    def git(*a):
+        try:
+            return subprocess.run(["git", "-c", "safe.directory=*", "-C", str(REPO)] + list(a), capture_output=True, text=True, timeout=120).stdout.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+    head = git("rev-parse", "HEAD")
+    dirty = git("status", "--porcelain", "--untracked-files=no")
+    return head, ("unknown" if not head else "dirty" if dirty else "clean")
 
 
 def main():
-    sys.stdout.reconfigure(errors="replace")  # cp932 の画面で表せない字（— など）で落ちないように
-    ap = argparse.ArgumentParser()
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")  # cp932 の画面で表せない字で落ちないように
+    yosc = Path(os.environ.get("YOSC") or r"C:\path\to\YOSC")
+    ap = argparse.ArgumentParser(description="本番用の候補 exe（起動時 checked の petad）を全量で検証する。配備はしない。")
     ap.add_argument("--snapshot", type=Path, help="検証する snapshot（既定は backup の直近）")
     ap.add_argument("--previous", type=Path, help="apply の経路で先に load する snapshot（既定は backup の1つ前）")
-    ap.add_argument("--fast", type=Path, action="append", default=[], help="高速版 solver のヘッダー（複数可）")
+    ap.add_argument("--fast-header", type=Path, help="高速版 solver のヘッダー（既定は src/petad_fast_solver.h）")
     ap.add_argument("--work", type=Path, default=Path(r"C:\petad_work"))
     ap.add_argument("--threads", type=int, default=3)
     ap.add_argument("--oracle-threads", type=int, default=2)
     ap.add_argument("--min-free-gb", type=float, default=12.0)
-    ap.add_argument("--skip-oracle", action="store_true")
-    ap.add_argument("--skip-production", action="store_true")
+    ap.add_argument("--command-timeout", type=float, default=7200, help="petad の1命令の制限秒（超えたら無応答として強制終了し、不合格）")
+    ap.add_argument("--oracle-timeout", type=float, default=6 * 3600)
+    ap.add_argument("--build-timeout", type=float, default=3600)
+    ap.add_argument("--keep-outputs", action="store_true", help="oracle と一致した出力も消さずに残す")
+    ap.add_argument("--skip-oracle", action="store_true", help="oracle を省略する（認定しない）")
+    ap.add_argument("--skip-production", action="store_true", help="本番 petad の確認を省略する（認定しない）")
+    ap.add_argument("--skip-faults", action="store_true", help="故障の試験を省略する（認定しない）")
+    ap.add_argument("--allow-dirty", action="store_true", help="git に未コミットの変更があっても実行する（認定しない）")
+    # 以下は場所の指定（SHOGI では既定のまま。別の環境で手順を試すときに使う）。
+    ap.add_argument("--backup", type=Path, default=yosc / "runtime" / "gui" / "book" / "backup")
+    ap.add_argument("--oracle", type=Path, default=yosc / "runtime" / "material128" / "YO-MATERIAL.exe")
+    ap.add_argument("--production", type=Path, default=yosc / "runtime" / "petad" / "petad.exe")
+    ap.add_argument("--bash", type=Path, default=Path(r"C:\msys64\usr\bin\bash.exe"))
+    ap.add_argument("--builder", type=Path, help="build_dev.sh の代わりに使うビルド手順（BUILDER OUT [FAST_HEADER]。環境変数 DEFAULT_SOLVER=Checked）")
     args = ap.parse_args()
 
     free = free_memory_gb()
     if free < args.min_free_gb:
-        sys.exit(f"空きメモリ {free:.1f}GB < {args.min_free_gb}GB。採掘を止めてから実行すること（本番に影響させないため）。")
+        stop(f"空きメモリ {free:.1f}GB < {args.min_free_gb}GB。採掘を止めてから実行すること（本番に影響させないため）。")
     if args.snapshot and args.previous:
         snapshot, previous = args.snapshot, args.previous
     else:
-        latest, prev = recent_snapshots()
+        latest, prev = recent_snapshots(args.backup)
         snapshot = args.snapshot or latest
         previous = args.previous or prev
+    for p in (snapshot, previous):
+        if not p.is_file():
+            stop(f"snapshot が無い: {p}")
+    head, state = git_state()
+    if state != "clean" and not args.allow_dirty:
+        stop(f"git の状態が {state}（未コミットの変更がある、または git で確かめられない）。コミットしてから実行すること。試すだけなら --allow-dirty（認定はしない）。")
     work = args.work / datetime.datetime.now().strftime("%Y%m%dT%H%M%S")
     work.mkdir(parents=True)
     if shutil.disk_usage(work).free < snapshot.stat().st_size * 10:
-        sys.exit("空きディスクが足りない（snapshot の10倍を目安）。")
+        stop("空きディスクが足りない（snapshot の10倍を目安）。")
     log(f"空きメモリ {free:.1f}GB / snapshot {snapshot.name} / 1つ前 {previous.name} / 作業 {work}")
 
+    try:
+        validate(args, work, snapshot, previous, head, state, free)
+    except SystemExit:
+        raise
+    except BaseException as e:  # 途中で検証スクリプト自身が失敗した。候補を認定せず、誤って使われないように名前を変える。
+        candidate = work / CANDIDATE_NAME
+        if candidate.exists():
+            try:
+                candidate.rename(work / ("REJECTED_" + CANDIDATE_NAME + ".bin"))
+            except OSError:
+                pass
+        (work / "NOT_CERTIFIED.json").write_text(json.dumps({"verdict": "NOT_CERTIFIED", "error": f"validation script failed: {type(e).__name__}: {e}"}, ensure_ascii=False, indent=2), encoding="utf-8")
+        log(f"検証スクリプトが途中で失敗した。認定しない: {type(e).__name__}: {e}")
+        raise
+
+
+def validate(args, work, snapshot, previous, head, state, free):
+    v = Validation(args, work)
+    T = args.command_timeout
+    if state != "clean":
+        v.skip("git に未コミットの変更が無い", f"--allow-dirty（状態 {state}）")
+    if args.fast_header:
+        log(f"高速版 solver のヘッダー: {args.fast_header}")
+
+    # 2. 候補のビルド。以後、この1個だけを検証する。
+    candidate = work / CANDIDATE_NAME
+    build_candidate(args, candidate)
+    candidate_sha = sha256(candidate)
+    log(f"候補 {candidate.name} SHA-256 {candidate_sha}")
+
+    # 3. 入力を写す。
     inp, before = work / "input.ybb", work / "previous.ybb"
-    shutil.copy2(snapshot, inp)
-    shutil.copy2(previous, before)
+    copy_stable(snapshot, inp)
+    copy_stable(previous, before)
+    report = {"schema": 2, "started": datetime.datetime.now().isoformat(timespec="seconds"), "work": str(work),
+              "snapshot": str(snapshot), "snapshot_sha256": sha256(inp), "snapshot_bytes": inp.stat().st_size,
+              "previous": str(previous), "previous_sha256": sha256(before),
+              "git": head, "git_state": state, "free_memory_gb_at_start": round(free, 1),
+              "candidate": {"name": candidate.name, "sha256": candidate_sha, "bytes": candidate.stat().st_size,
+                            "fast_header": str(args.fast_header or REPO / "src" / "petad_fast_solver.h")}}
 
-    dev = work / "petad_dev.exe"
-    build(dev)
-    fast_exes = []
-    for i, header in enumerate(args.fast):
-        exe = work / f"petad_fast{i}.exe"
-        build(exe, header)
-        fast_exes.append((header, exe))
+    # 候補の版（常駐させずに取る）。
+    build = {}
+    try:
+        r = subprocess.run([str(candidate), "--version"], capture_output=True, timeout=120, cwd=work)
+        build = (json.loads(r.stdout.decode("utf-8", errors="replace")) or {}).get("build") or {}
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        build = {"error": str(e)}
+    report["candidate"]["build"] = build
+    v.check("候補: --version が版の情報を返す", all(build.get(k) for k in ("version", "git", "git_state", "source_sha256", "fast_solver", "fast_solver_sha256", "upstream", "compiler", "default_solver")), build)
+    v.check("候補: 起動時の方式が checked", build.get("default_solver") == "checked", build.get("default_solver"))
+    v.check("候補: 埋め込まれた commit が、いまの作業コピーの HEAD と同じ", bool(head) and build.get("git") == head, f"exe {build.get('git')} / HEAD {head}")
+    if state == "clean":
+        v.check("候補: 未コミットの変更なしでビルドされた", build.get("git_state") == "clean", build.get("git_state"))
+    lock = re.search(r'"commit":\s*"([0-9a-f]{40})"', (REPO / "upstream.lock").read_text(encoding="utf-8"))
+    v.check("候補: upstream の commit が upstream.lock と同じ", bool(lock) and build.get("upstream") == lock.group(1), build.get("upstream"))
+    fast_file = args.fast_header or REPO / "src" / "petad_fast_solver.h"
+    v.check("候補: 組み込まれた高速版ヘッダーの SHA-256 が、指定したファイルと同じ", build.get("fast_solver_sha256") == sha256(fast_file), build.get("fast_solver_sha256"))
 
-    report = {"snapshot": str(snapshot), "snapshot_sha256": sha256(inp), "previous": str(previous), "work": str(work),
-              "git": subprocess.run(["git", "-c", "safe.directory=*", "-C", str(REPO), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip(),
-              "fast_solver_sha256": sha256(REPO / "src" / "petad_fast_solver.h"),
-              "free_memory_gb_at_start": round(free, 1), "runs": {}, "sha256": {}}
+    # 4. oracle。
+    oracle_sha = None
+    if args.skip_oracle:
+        v.skip("oracle の出力を作った", "--skip-oracle")
+    else:
+        seconds, error = run_oracle(args, work, "input.ybb", "oracle.ybb")
+        if v.check("oracle の出力を作った", seconds is not None, error):
+            report["oracle_s"] = round(seconds, 1)
+            oracle_sha = sha256(work / "oracle.ybb")
+            v.sha["oracle"] = oracle_sha
 
-    if not args.skip_oracle:
-        report["oracle_s"] = round(run_oracle(work, "input.ybb", "oracle.ybb", args.oracle_threads), 1)
-        report["sha256"]["oracle"] = sha256(work / "oracle.ybb")
+    # 5. 本番の petad（写しを動かす）。
+    if args.skip_production:
+        v.skip("本番 petad の出力が oracle と一致", "--skip-production")
+    elif not args.production.is_file():
+        v.check("本番 petad の exe がある", False, f"{args.production} が無い")
+    else:
+        production = work / "production_copy.exe"
+        copy_stable(args.production, production)
+        report["production_sha256"] = sha256(production)
+        res = v.run("production", production, [(f"threads {args.threads}", 60), (f"load {inp}", T), ("solve", T), ("write {out:production}", T)])
+        v.check("production: load・solve・write が成功", all(v.find(res, c).get("ok") is True for c in ("load", "solve", "write")), [r.get("error") for r in res if not r.get("ok", True)])
+        v.output_matches("production", "production", oracle_sha)
 
-    def petad_run(name, exe, commands):
-        """commands の中の "write NAME" は作業フォルダの NAME.ybb へ書く。"""
-        full = [f"threads {args.threads}"]
-        outputs = []
-        for c in commands:
-            if c.startswith("write "):
-                out = work / (c[6:] + ".ybb")
-                outputs.append((c[6:], out))
-                c = f"write {out}"
-            full.append(c)
-        report["runs"][name] = drive(exe, full)
-        for key, out in outputs:
-            if out.exists():
-                report["sha256"][key] = sha256(out)
+    # 6. 候補: 全量。
+    res = v.run("candidate_full", candidate, [(f"threads {args.threads}", 60), (f"load {inp}", T), ("solve", T), ("write {out:candidate_checked}", T),
+                                              ("solver ref", 60), ("solve", T), ("write {out:candidate_ref}", T),
+                                              ("solver fast", 60), ("solve-compare", T), ("write {out:candidate_fast}", T), ("stats", T)])
+    ready = res[0]
+    v.check("candidate_full: 起動時の応答が ok・方式 checked", ready.get("ok") is True and ready.get("cmd") == "ready" and ready.get("solver") == "checked", ready)
+    v.check("candidate_full: 起動時の応答の版が --version と同じ", ready.get("version") == build.get("version") and ready.get("git") == build.get("git"), ready)
+    load = v.find(res, "load")
+    v.check("candidate_full: load が成功", load.get("ok") is True and isinstance(load.get("positions"), int) and load.get("positions") > 0, load.get("error"))
+    solve = v.find(res, "solve", 0)
+    v.checked_solve_ok("candidate_full", solve)
+    v.check("candidate_full: solve の局面数が load と同じ", solve.get("positions") is not None and solve.get("positions") == load.get("positions"), (solve.get("positions"), load.get("positions")))
+    v.write_ok("candidate_full", v.find(res, "write", 0), solve)
+    v.output_matches("candidate_full", "candidate_checked", oracle_sha)
+    v.check("candidate_full: ref の solve・write が成功", v.find(res, "solve", 1).get("ok") is True and v.find(res, "write", 1).get("ok") is True, v.find(res, "solve", 1).get("error"))
+    v.output_matches("candidate_full", "candidate_ref", oracle_sha)
+    sc = v.find(res, "solve-compare")
+    v.check("candidate_full: fast の solve-compare が成功し、ref と照合した", sc.get("ok") is True and sc.get("compared_with_ref") is True, sc.get("error"))
+    v.check("candidate_full: fast の write が成功", v.find(res, "write", 2).get("ok") is True, v.find(res, "write", 2).get("error"))
+    v.output_matches("candidate_full", "candidate_fast", oracle_sha)
 
-    if not args.skip_production:
-        petad_run("production", PRODUCTION, [f"load {inp}", "solve", "write production"])
-    petad_run("dev", dev, [f"load {inp}", "solver ref", "solve", "write dev_ref",
-                           "solver fast", "solve-compare", "write dev_fast",
-                           "solver checked", "solve", "write dev_checked"])
-    petad_run("dev_apply", dev, [f"load {before}", "solver fast", "solve", f"apply {inp}", "solve-compare", "write dev_fast_apply"])
-    for i, (header, exe) in enumerate(fast_exes):
-        petad_run(f"alt{i}", exe, [f"load {inp}", "solver fast", "solve-compare", f"write alt{i}_fast"])
-        report["runs"][f"alt{i}"].insert(0, {"header": str(header)})
+    # 7. 候補: apply の経路（GUI と同じ）。
+    res = v.run("candidate_apply", candidate, [(f"threads {args.threads}", 60), (f"load {before}", T), ("solve", T), (f"apply {inp}", T),
+                                               ("verify-graph", T), ("check-retro", T), ("solve", T), ("write {out:candidate_apply}", T)])
+    v.checked_solve_ok("candidate_apply（1つ前）", v.find(res, "solve", 0))
+    ap_r = v.find(res, "apply")
+    v.check("candidate_apply: apply が成功（差分更新 1回）", ap_r.get("ok") is True and ap_r.get("applies_since_load") == 1 and ap_r.get("positions") == load.get("positions"),
+            json.dumps({k: ap_r.get(k) for k in ("ok", "applies_since_load", "positions", "error")}))
+    v.check("candidate_apply: apply した snapshot が input と同じ（指紋）", ap_r.get("file_fingerprint") is not None and ap_r.get("file_fingerprint") == load.get("file_fingerprint"),
+            (ap_r.get("file_fingerprint"), load.get("file_fingerprint")))
+    vg = v.find(res, "verify-graph")
+    v.check("candidate_apply: verify-graph で差分更新と全量構築が一致", vg.get("ok") is True and vg.get("mismatched_positions") == 0, vg)
+    cr = v.find(res, "check-retro")
+    v.check("candidate_apply: check-retro で親の見落としなし", cr.get("ok") is True, cr.get("error") or cr)
+    solve2 = v.find(res, "solve", 1)
+    v.checked_solve_ok("candidate_apply", solve2)
+    v.check("candidate_apply: グラフと結果の指紋が、全量 load のときと同じ",
+            solve2.get("graph_fingerprint") is not None and solve2.get("graph_fingerprint") == solve.get("graph_fingerprint")
+            and solve2.get("output_fingerprint") == solve.get("output_fingerprint"), (solve2.get("graph_fingerprint"), solve.get("graph_fingerprint")))
+    v.write_ok("candidate_apply", v.find(res, "write"), solve2)
+    v.output_matches("candidate_apply", "candidate_apply", oracle_sha)
 
-    oracle_sha = report["sha256"].get("oracle")
-    report["match_oracle"] = {k: (v == oracle_sha) for k, v in report["sha256"].items() if k != "oracle"} if oracle_sha else None
-    (work / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    lines = [f"# petad_dev 全量検証 {work.name}", "", f"- snapshot: `{snapshot.name}`（SHA-256 `{report['snapshot_sha256']}`）",
-             f"- apply の経路で先に load: `{previous.name}`", f"- 高速版 solver: SHA-256 `{report['fast_solver_sha256']}`",
-             f"- petad_dev: `{report['git']}`", f"- 開始時の空きメモリ: {report['free_memory_gb_at_start']}GB", "",
-             "| 出力 | SHA-256 | oracle と一致 |", "|---|---|---|"]
-    for k, v in report["sha256"].items():
-        match = "—" if k == "oracle" or not oracle_sha else ("○" if v == oracle_sha else "×")
-        lines.append(f"| {k} | `{v}` | {match} |")
-    lines += ["", "| 実行 | 命令 | solver | solve 合計 | values | policy | ties | ref 照合 | 区間 | peak commit |", "|---|---|---|---|---|---|---|---|---|---|"]
-    for name, results in report["runs"].items():
-        for r in results:
-            if r.get("cmd") == "solve":
-                t = r.get("timings", {})
-                check = "—"
-                if r.get("compared_with_ref"):
-                    check = f"一致（ref {r.get('ref_total_s', 0):.1f}s）"
-                elif "fast_check" in r:
-                    fc = r["fast_check"]
-                    check = f"fast {'一致' if fc.get('identical') else '不一致 ' + fc.get('diff', '')}（{fc.get('total_s', 0):.1f}s）"
-                lines.append(f"| {name} | {r.get('_command')} | {r.get('solver', 'ref')} | {r.get('total_s', 0):.1f} | {r.get('values_s', 0):.1f} | "
-                             f"{r.get('policy_s', 0):.1f} | {r.get('ties_s', 0):.1f} | {check} | {', '.join(f'{k} {v:.1f}' for k, v in t.items())} | "
-                             f"{r.get('peak_commit', 0) / 2**30:.2f}GB |")
-            elif not r.get("ok", True):
-                lines.append(f"| {name} | {r.get('_command')} | 失敗 | {r.get('error', '')} | | | | | | |")
-    (work / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    log(f"終わった: {work / 'report.md'}")
-    print("\n".join(lines))
-    bad = [k for k, ok in (report["match_oracle"] or {}).items() if not ok]
-    failed = [f"{name}: {r.get('_command')}" for name, results in report["runs"].items() for r in results if not r.get("ok", True)]
+    # 8. 候補: 故障の試験（試験用の命令は、この実行のときだけ環境変数で有効にする）。
+    if args.skip_faults:
+        v.skip("故障の試験", "--skip-faults")
+    else:
+        commands = [(f"threads {args.threads}", 60), ("config", 60), (f"load {inp}", T)]
+        for fault, _ in FAULT_CASES:
+            commands += [(f"test-fast-fault {fault}", 60),
+                         (f"fast-timeout {FAULT_TIMEOUT_S if fault == 'hang' else 0}", 60),
+                         (f"fast-memory-limit {FAULT_MEMORY_LIMIT_MB if fault == 'alloc' else 'auto'}", 60),
+                         ("solve", T), ("write {out:fault_" + fault + "}", T)]
+        bad_snapshot = work / "truncated.ybb"
+        with open(inp, "rb") as f:
+            bad_snapshot.write_bytes(f.read(min(1 << 20, max(64, inp.stat().st_size // 2))))
+        commands += [("test-fast-fault none", 60), ("fast-timeout 0", 60), ("fast-memory-limit auto", 60), ("solve", T),
+                     (f"apply {bad_snapshot}", T), ("write {out:after_failed_apply}", T), ("solve", T),
+                     (f"load {bad_snapshot}", T), ("write {out:after_failed_load}", T)]
+        res = v.run("candidate_faults", candidate, commands, env={"PETAD_ENABLE_TEST_HOOKS": "1", "PETAD_FAST_BREAKER": "0", "PETAD_MAX_GRAPH_DUMPS": "0"})
+        v.check("candidate_faults: 試験用の命令が有効になった", v.find(res, "config").get("test_hooks") is True, v.find(res, "config").get("test_hooks"))
+        for i, (fault, expected) in enumerate(FAULT_CASES):
+            s, w = v.find(res, "solve", i), v.find(res, "write", i)
+            fc = s.get("fast_check") if isinstance(s.get("fast_check"), dict) else {}
+            name = f"故障 {fault}"
+            v.check(f"{name}: solve は成功する（ref の結果を採用）", s.get("ok") is True, s.get("error"))
+            v.check(f"{name}: 判定が {expected}・identical は false", fc.get("status") == expected and fc.get("identical") is False, json.dumps({k: fc.get(k) for k in ("status", "identical", "diff")}))
+            v.check(f"{name}: verified が {'true' if expected == 'mismatch' else 'false'}", fc.get("verified") is (expected == "mismatch"), fc.get("verified"))
+            if fault == "mismatch_one":
+                v.check(f"{name}: 食い違い 1局面（selected）と数えた", fc.get("mismatched_positions") == 1 and v.get(fc, "mismatch_by_field", "selected") == 1 and fc.get("first_mismatch") == 0, json.dumps(fc)[:300])
+                v.check(f"{name}: 詳細の記録ファイルを書いた", bool(fc.get("report")) and (work / "petad_checked_log" / str(fc.get("report"))).is_file(), fc.get("report"))
+            if fault == "hang":
+                v.check(f"{name}: 制限時間で打ち切った", isinstance(s.get("_seconds"), float) and fc.get("timeout_s") == FAULT_TIMEOUT_S and v.get(fc, "worker", "wall_s") is not None
+                        and v.get(fc, "worker", "wall_s") < FAULT_TIMEOUT_S + 60, json.dumps(fc.get("worker")))
+            if fault == "alloc":
+                limit = FAULT_MEMORY_LIMIT_MB << 20
+                peak = v.get(fc, "worker", "peak_memory")
+                v.check(f"{name}: メモリ上限が実際に効いた（子の最大使用量が上限付近で止まった）",
+                        v.get(fc, "worker", "memory_limited") is True and isinstance(peak, int) and 0 < peak <= limit + (768 << 20), json.dumps(fc.get("worker")))
+            v.write_ok(name, w, s)
+            v.output_matches(name, "fault_" + fault, oracle_sha)
+        n = len(FAULT_CASES)
+        v.checked_solve_ok("故障の後の通常の solve", v.find(res, "solve", n))
+        fa = v.find(res, "apply")
+        v.check("壊れた snapshot の apply は失敗する", fa.get("ok") is False and bool(fa.get("error")), fa)
+        w1 = v.find(res, "write", n)
+        v.check("失敗した apply の後は書き出せない", w1.get("ok") is False and not (work / "after_failed_apply.ybb").exists(), w1)
+        v.check("失敗した apply の後は solve も拒否する", v.find(res, "solve", n + 1).get("ok") is False, v.find(res, "solve", n + 1))
+        fl = v.find(res, "load", 1)
+        v.check("壊れた snapshot の load は失敗する", fl.get("ok") is False and bool(fl.get("error")), fl)
+        w2 = v.find(res, "write", n + 1)
+        v.check("失敗した load の後は書き出せない", w2.get("ok") is False and not (work / "after_failed_load.ybb").exists(), w2)
+        leftovers = [p.name for p in work.glob("*.tmp")]
+        v.check("作りかけの .tmp が残っていない", not leftovers, leftovers)
+
+    # 9. 候補が検証の間に変わっていないこと。
+    final_sha = sha256(candidate) if candidate.is_file() else None
+    v.check("候補の exe が検証の間に変わっていない（SHA-256）", final_sha == candidate_sha, f"{final_sha} != {candidate_sha}")
+
+    failed = [c for c in v.checks if c["status"] == "FAIL"]
+    certified = not failed and not v.skipped
+    verdict = "CERTIFIED" if certified else "NOT_CERTIFIED"
+    report.update({"finished": datetime.datetime.now().isoformat(timespec="seconds"), "verdict": verdict, "sha256": v.sha,
+                   "checks": v.checks, "failed": len(failed), "skipped": v.skipped, "runs": v.runs})
     if failed:
-        log("失敗した命令: " + " / ".join(failed))
-    if oracle_sha and not bad and not failed:
-        staged = {}
-        for name, mode in (("petad_checked.exe", "Checked"), ("petad_fast.exe", "Fast")):
-            build(work / name, default_solver=mode)
-            staged[name] = sha256(work / name)
-        report["staged"] = staged
-        (work / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-        with open(work / "report.md", "a", encoding="utf-8") as f:
-            f.write("\n本番用の候補（配備はしていない）:\n\n")
-            for k, v in staged.items():
-                f.write(f"- `{k}` SHA-256 `{v}`\n")
-        log(f"全部一致。本番用の候補を作った: {', '.join(staged)}")
-    sys.exit(1 if bad or failed else 0)
+        rejected = work / ("REJECTED_" + CANDIDATE_NAME + ".bin")
+        try:
+            candidate.rename(rejected)
+            report["candidate"]["renamed_to"] = rejected.name
+        except OSError as e:
+            report["candidate"]["rename_error"] = str(e)
+    (work / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    manifest = {"verdict": verdict, "candidate": report["candidate"], "snapshot": report["snapshot"], "snapshot_sha256": report["snapshot_sha256"],
+                "previous_sha256": report["previous_sha256"], "oracle_sha256": oracle_sha, "git": head, "git_state": state,
+                "checks_passed": sum(c["status"] == "PASS" for c in v.checks), "checks_failed": [c for c in failed], "skipped": v.skipped,
+                "finished": report["finished"], "note": "この認定は、この SHA-256 の exe についてだけ有効。配備はしていない。"}
+    (work / (verdict + ".json")).write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    lines = [f"# petad 候補の全量検証 {work.name}", "", f"**結果: {'認定（CERTIFIED）' if certified else '認定しない（NOT_CERTIFIED）'}**",
+             f"（必須の検査 {len(v.checks)} 件: 合格 {sum(c['status'] == 'PASS' for c in v.checks)} / 不合格 {len(failed)} / 省略 {len(v.skipped)}）", "",
+             f"- 候補: `{candidate.name}` SHA-256 `{candidate_sha}`",
+             f"- 版: `{build.get('version')}` / commit `{build.get('git')}`（{build.get('git_state')}）/ 高速版 `{build.get('fast_solver')}` / {build.get('compiler')}",
+             f"- snapshot: `{snapshot.name}`（SHA-256 `{report['snapshot_sha256']}`）", f"- apply の経路で先に load: `{previous.name}`",
+             f"- 開始時の空きメモリ: {report['free_memory_gb_at_start']}GB", ""]
+    if failed:
+        lines += ["## 不合格の検査", ""] + [f"- {c['name']} — {c['detail']}" for c in failed] + [""]
+    if v.skipped:
+        lines += ["## 省略した検査（このため認定しない）", ""] + [f"- {s}" for s in v.skipped] + [""]
+    lines += ["## 出力の SHA-256", "", "| 出力 | SHA-256 | oracle と一致 |", "|---|---|---|"]
+    for k, s in v.sha.items():
+        lines.append(f"| {k} | `{s}` | {'—' if k == 'oracle' else '未確認' if not oracle_sha else '○' if s == oracle_sha else '×'} |")
+    lines += ["", "## solve の時間とメモリ", "", "| 実行 | 命令 | 方式 | solve 合計 | values | policy | ties | 照合 | 高速版の検査 | peak commit |", "|---|---|---|---|---|---|---|---|---|---|"]
+    for name, results in v.runs.items():
+        for r in results:
+            if r.get("cmd") == "solve" and r.get("ok"):
+                fc = r.get("fast_check") if isinstance(r.get("fast_check"), dict) else None
+                check = f"ref と一致（{r.get('ref_total_s', 0):.1f}s）" if r.get("compared_with_ref") else (fc.get("status", "?") if fc else "—")
+                extra = f"{fc.get('total_s', 0):.1f}s（子 {v.get(fc, 'worker', 'solve_s') or 0:.1f}s・子の最大 {(v.get(fc, 'worker', 'peak_memory') or 0) / 2**30:.2f}GB）" if fc else "—"
+                lines.append(f"| {name} | {r.get('_command')} | {r.get('solver', 'ref')} | {r.get('total_s', 0):.1f} | {r.get('values_s', 0):.1f} | "
+                             f"{r.get('policy_s', 0):.1f} | {r.get('ties_s', 0):.1f} | {check} | {extra} | {r.get('peak_commit', 0) / 2**30:.2f}GB |")
+            elif r.get("ok") is False and r.get("_command") not in ("(quit)",):
+                lines.append(f"| {name} | {r.get('_command')} | 失敗 | {str(r.get('error', ''))[:120]} | | | | | | |")
+    lines += ["", "## 必須の検査", "", "| 検査 | 結果 |", "|---|---|"] + [f"| {c['name']} | {c['status']} |" for c in v.checks]
+    (work / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print("\n".join(lines[:12 + len(failed) + len(v.skipped)]))
+    log(f"終わった: {work / 'report.md'}")
+    if certified:
+        log(f"認定: {candidate}（SHA-256 {candidate_sha}）。配備はしていない。")
+        sys.exit(0)
+    log("認定しない。" + (f"不合格 {len(failed)} 件。" if failed else "") + (f"省略 {len(v.skipped)} 件。" if v.skipped else ""))
+    sys.exit(1 if failed else 3)
 
 
 if __name__ == "__main__":

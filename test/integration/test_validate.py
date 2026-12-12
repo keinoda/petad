@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""scripts/validate_on_shogi.py そのものの試験（Linux）。
+
+正しい候補を認定すること、そして「偽の合格」を出さないこと（応答の項目が無い・identical が false・出力が無い／違う・
+無応答・異常終了・oracle と不一致・検査の省略、のどれでも認定しないこと）を確かめる。
+
+  python3 test/integration/test_validate.py --linux-work WORK --work DIR [--only name,name]
+
+  --linux-work  test/linux/build_linux.sh WORK release を済ませた作業フォルダ
+git に未コミットの変更がある間は、正しい候補でも「認定しない（終了コード 3）」になる（それが正しい動作）。
+"""
+import argparse
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+HERE = Path(__file__).resolve().parent
+VALIDATE = REPO / "scripts" / "validate_on_shogi.py"
+
+# (名前, 包み方, 追加の引数, 期待する終了コード, 不合格になるはずの検査の名前の一部)
+WRAPPED = [
+    ("not_identical", 1, "fast_check.identical"),
+    ("drop_fast_check", 1, "fast_check.identical"),
+    ("drop_identical", 1, "fast_check.identical"),
+    ("fewer_compared", 1, "全局面を突き合わせた"),
+    ("ledger_failed", 1, "記録（ledger）に書けた"),
+    ("no_output", 1, "出力ファイル candidate_checked.ybb がある"),
+    ("corrupt_output", 1, "candidate_checked.ybb の SHA-256 が oracle と一致"),
+    ("hang", 1, "プロセスが正常に終了した"),
+    ("die", 1, "プロセスが正常に終了した"),
+    ("bad_exit", 1, "プロセスが正常に終了した"),
+    ("ready_ref", 1, "起動時の応答が ok・方式 checked"),
+    ("faults_identical", 1, "判定が crash"),
+    ("stale_write", 1, "失敗した apply の後は書き出せない"),
+]
+
+
+def make_executable(path, text):
+    path.write_text(text)
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--linux-work", required=True)
+    ap.add_argument("--work", required=True)
+    ap.add_argument("--only", default="")
+    a = ap.parse_args()
+    lw = Path(a.linux_work).resolve()
+    work = Path(a.work).resolve()
+    shutil.rmtree(work, ignore_errors=True)
+    (work / "backup").mkdir(parents=True)
+    only = [x for x in a.only.split(",") if x]
+
+    # 入力: 連続する2世代（名前は本番の backup と同じ形）。
+    subprocess.run([str(lw / "bin" / "ybb_gen"), str(work / "gen"), "positions=8000", "generations=2", "add=200", "delete=80", "modify=120", "depth=1", "cycles=10", "seed=77"],
+                   check=True, stdout=subprocess.DEVNULL)
+    shutil.move(str(work / "gen-000.ybb"), str(work / "backup" / "book_miner-20260101000000_1.ybb"))
+    shutil.move(str(work / "gen-001.ybb"), str(work / "backup" / "book_miner-20260102000000_2.ybb"))
+    inputs_before = {p.name: (p.stat().st_size, p.stat().st_mtime_ns) for p in (work / "backup").iterdir()}
+
+    oracle = lw / "bin" / "oracle"
+    production = lw / "bin" / "petad_ref_release"
+    builder = REPO / "test" / "linux" / "build_candidate.sh"
+    env = dict(os.environ, PETAD_LINUX_WORK=str(lw))
+    dirty = bool(subprocess.run(["git", "-C", str(REPO), "status", "--porcelain", "--untracked-files=no"], capture_output=True, text=True).stdout.strip())
+    base = [sys.executable, str(VALIDATE), "--backup", str(work / "backup"), "--oracle", str(oracle), "--production", str(production),
+            "--min-free-gb", "0.5", "--threads", "3"] + (["--allow-dirty"] if dirty else [])
+    good_code = 3 if dirty else 0
+
+    results = []
+
+    def run(name, extra, expect_code, expect_fail=None, builder_path=builder, timeout=1800):
+        if only and name not in only:
+            return
+        out = work / "runs" / name
+        out.mkdir(parents=True)
+        cmd = base + ["--work", str(out), "--builder", str(builder_path)] + extra
+        r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=timeout)
+        runs = sorted(p for p in out.iterdir() if p.is_dir())
+        folder = runs[-1] if runs else None
+        problems = []
+        if r.returncode != expect_code:
+            problems.append(f"exit code {r.returncode}, expected {expect_code}")
+        if folder is None:
+            if expect_code != 2:
+                problems.append("no work folder")
+        elif expect_code != 2:
+            certified = (folder / "CERTIFIED.json").exists()
+            rejected = (folder / "NOT_CERTIFIED.json").exists()
+            if certified == rejected:
+                problems.append("exactly one of CERTIFIED.json / NOT_CERTIFIED.json must exist")
+            if certified != (expect_code == 0):
+                problems.append(f"CERTIFIED.json exists={certified}")
+            report = json.loads((folder / "report.json").read_text(encoding="utf-8")) if (folder / "report.json").exists() else {}
+            failed = [c["name"] for c in report.get("checks", []) if c["status"] == "FAIL"]
+            if expect_code == 1:
+                if expect_fail and not any(expect_fail in f for f in failed):
+                    problems.append(f"expected a failed check containing {expect_fail!r}; failed: {failed[:6]}")
+                if (folder / "petad_checked.exe").exists() or not (folder / "REJECTED_petad_checked.exe.bin").exists():
+                    problems.append("a rejected candidate must be renamed to REJECTED_petad_checked.exe.bin")
+            else:
+                if failed:
+                    problems.append(f"unexpected failed checks: {failed[:6]}")
+                if not (folder / "petad_checked.exe").exists():
+                    problems.append("candidate exe is missing")
+            if expect_code == 0:
+                m = json.loads((folder / "CERTIFIED.json").read_text(encoding="utf-8"))
+                import hashlib
+                if m["candidate"]["sha256"] != hashlib.sha256((folder / "petad_checked.exe").read_bytes()).hexdigest() or m["skipped"] or m["checks_failed"]:
+                    problems.append("CERTIFIED.json does not describe the candidate exe")
+            if expect_code == 3 and not report.get("skipped"):
+                problems.append("exit code 3 without a skipped check")
+        ok = not problems
+        results.append((name, ok, problems))
+        print(f"{'PASS' if ok else 'FAIL'}  {name:22} exit {r.returncode}  {'; '.join(problems)}", flush=True)
+        if not ok:
+            print(r.stdout[-1500:], r.stderr[-800:])
+
+    # 正しい候補。
+    run("good", [], good_code)
+    # 検査の省略は、不合格が無くても認定しない。
+    run("skip_oracle", ["--skip-oracle"], 3)
+    run("skip_production", ["--skip-production"], 3)
+    run("skip_faults", ["--skip-faults"], 3)
+
+    # oracle が違うバイト列を出す（= 候補の出力が oracle と一致しない）。
+    bad_oracle = work / "bad_oracle.py"
+    make_executable(bad_oracle, f"""#!{sys.executable}
+import subprocess, sys, os
+r = subprocess.run([{str(oracle)!r}], stdin=sys.stdin)
+p = "oracle.ybb"
+if os.path.exists(p):
+    with open(p, "r+b") as f:
+        f.seek(os.path.getsize(p) - 3); b = f.read(1); f.seek(-1, 1); f.write(bytes([b[0] ^ 1]))
+sys.exit(r.returncode)
+""")
+    run("oracle_differs", ["--oracle", str(bad_oracle)], 1, "SHA-256 が oracle と一致")
+    failing_oracle = work / "failing_oracle.sh"
+    make_executable(failing_oracle, "#!/bin/sh\ncat > /dev/null\nexit 1\n")
+    run("oracle_fails", ["--oracle", str(failing_oracle)], 1, "oracle の出力を作った")
+    run("production_missing", ["--production", str(work / "no_such_petad")], 1, "本番 petad の exe がある")
+
+    # 起動時の方式が checked でない候補（ビルド手順が DEFAULT_SOLVER を無視した）。
+    ref_builder = work / "ref_builder.sh"
+    make_executable(ref_builder, f"#!/bin/sh\nDEFAULT_SOLVER=Ref exec {builder} \"$@\"\n")
+    run("built_as_ref", [], 1, "起動時の方式が checked", builder_path=ref_builder)
+    # ビルドが失敗したら始めない（何も認定しない）。
+    broken_builder = work / "broken_builder.sh"
+    make_executable(broken_builder, "#!/bin/sh\necho no >&2\nexit 1\n")
+    run("build_fails", [], 2, builder_path=broken_builder)
+
+    # 応答や出力を1か所だけ変える包みを候補にする。
+    for mode, code, expect in WRAPPED:
+        wrapper_builder = work / f"builder_{mode}.sh"
+        make_executable(wrapper_builder, f"""#!/bin/sh
+set -e
+{builder} "$1.real"
+printf '#!/bin/sh\\nexec {sys.executable} {HERE / 'fake_petad.py'} {mode} %s "$@"\\n' "$1.real" > "$1"
+chmod +x "$1"
+""")
+        extra = ["--command-timeout", "20"] if mode == "hang" else []
+        run(mode, extra, code, expect, builder_path=wrapper_builder)
+    # 包みそのものが原因で落ちていないことの対照。
+    wrapper_builder = work / "builder_pass.sh"
+    make_executable(wrapper_builder, f"""#!/bin/sh
+set -e
+{builder} "$1.real"
+printf '#!/bin/sh\\nexec {sys.executable} {HERE / 'fake_petad.py'} pass %s "$@"\\n' "$1.real" > "$1"
+chmod +x "$1"
+""")
+    run("wrapper_control", [], good_code, builder_path=wrapper_builder)
+
+    inputs_after = {p.name: (p.stat().st_size, p.stat().st_mtime_ns) for p in (work / "backup").iterdir()}
+    untouched = inputs_before == inputs_after
+    print(f"{'PASS' if untouched else 'FAIL'}  input snapshots were not modified and nothing was added to the backup folder")
+    failed = [r for r in results if not r[1]] + ([] if untouched else [("inputs", False, [])])
+    print(f"\n{len(results) - len([r for r in results if not r[1]])}/{len(results)} scenarios behaved as expected" + ("（git が dirty なので、正しい候補は『認定しない（3）』が期待値）" if dirty else ""))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
