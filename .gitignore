@@ -1,5 +1,6 @@
-build/
-out/
+# ビルド出力はリポジトリ直下のものだけ無視する（out/ と書くと analysis/r3/out/ まで消える）
+/build/
+/out/
 *.exe
 *.obj
 *.o

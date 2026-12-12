@@ -1,9 +1,13 @@
 #!/bin/bash
 # 1本の候補ヘッダーを、長い突き合わせ試験（random を大きめまで・edge・chain）にかける。
-#   test/stress_candidate.sh HEADER [LABEL] [cl の追加引数...]
+#   test/stress_candidate.sh HEADER [LABEL] [コンパイラの追加引数...]
 # 例: test/stress_candidate.sh solver/fast/candidates/r3-bold-2.h bold-2-paranoid /DPETAD_FAST_PARANOID
 # 結果は build/stress/<LABEL>.log。食い違いがあれば、その入力が build/stress/<LABEL>/ に書き出される。
 #   RANDOM_CASES（既定 100000）  SEEDS（既定 "21 22 23"）  EDGE_CASES（既定 100000）  CHAIN_CASES（既定 300）
+# 既定は X3 の MSVC（test/build_msvc.cmd）でビルドする。CXX を設定すると、そのコンパイラでビルドする
+# （Linux や、SHOGI の MSYS2 の clang++）。フラグの既定は build_dev.sh（本番）の最適化フラグで、CXXFLAGS で替えられる。
+# 例: CXX=clang++ test/stress_candidate.sh src/petad_fast_solver.h clang-paranoid -DPETAD_FAST_PARANOID
+# 乱数の分布は標準ライブラリごとに違うので、同じ seed でも MSVC と libstdc++ では別の入力になる。
 set -u
 cd "$(dirname "$0")/.."
 h=$1; label=${2:-$(basename "$1" .h)}; shift; [ $# -gt 0 ] && shift
@@ -15,11 +19,21 @@ CHAIN_CASES=${CHAIN_CASES:-300}
 mkdir -p build/stress/$label
 log=build/stress/$label.log
 : > "$log"
-win=$(cygpath -m "$(realpath "$h")")
-sel=build/fast_$label; mkdir -p "$sel"; printf '#include "%s"\n' "$win" > "$sel/petad_fast_selected.h"; sel=$(cygpath -m "$(realpath "$sel")")
-MSYS_NO_PATHCONV=1 cmd /c "test\build_msvc.cmd solver_diff solver_diff_stress_$label /DPETAD_HAVE_FAST /I$sel $extra" > build/stress/$label.build.txt 2>&1
-if [ ! -f build/solver_diff_stress_$label.exe ] || grep -q " error " build/stress/$label.build.txt; then
-  echo "$label: BUILD FAILED" | tee -a "$log"; exit 1
+built=1
+if [ -n "${CXX:-}" ]; then
+  abs=$(cygpath -m "$(realpath "$h")" 2>/dev/null || realpath "$h")
+  rm -f build/solver_diff_stress_$label.exe
+  $CXX ${CXXFLAGS:--std=c++17 -fpermissive -O3 -ffast-math -DNDEBUG -Wno-unused-parameter -mbmi -mbmi2 -mavx2 -march=corei7-avx} \
+    -Isolver/upstream -Isrc "-DPETAD_FAST_SOLVER=\"$abs\"" $extra test/solver_diff/solver_diff.cpp \
+    -o build/solver_diff_stress_$label.exe > build/stress/$label.build.txt 2>&1 || built=0
+else
+  win=$(cygpath -m "$(realpath "$h")")
+  sel=build/fast_$label; mkdir -p "$sel"; printf '#include "%s"\n' "$win" > "$sel/petad_fast_selected.h"; sel=$(cygpath -m "$(realpath "$sel")")
+  MSYS_NO_PATHCONV=1 cmd /c "test\build_msvc.cmd solver_diff solver_diff_stress_$label /DPETAD_HAVE_FAST /I$sel $extra" > build/stress/$label.build.txt 2>&1
+  grep -q " error " build/stress/$label.build.txt && built=0
+fi
+if [ $built -eq 0 ] || [ ! -f build/solver_diff_stress_$label.exe ]; then
+  echo "$label: BUILD FAILED (build/stress/$label.build.txt)" | tee -a "$log"; exit 1
 fi
 exe=$(realpath build/solver_diff_stress_$label.exe)
 cd build/stress/$label

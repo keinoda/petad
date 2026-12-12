@@ -19,7 +19,7 @@
 
 手順:
  1. 空きメモリ・空きディスク・git の状態を確かめる。
- 2. 候補 petad_checked.exe をビルドする（build_dev.sh。起動時 checked）。SHA-256 を控える。
+ 2. 候補 petad_checked.exe をビルドする。Windows では同じ exe で小規模 E2E を先に実施する。
  3. 直近の完成 snapshot と、その1つ前を作業フォルダへ写す（元は読むだけ）。
  4. oracle（YO-MATERIAL.exe makebook peta_shock）で直近の全量を作る。
  5. 本番の petad.exe（写し）で load→solve→write（今の本番が oracle と一致しているかの確認）。
@@ -330,14 +330,16 @@ class Validation:
                    json.dumps({k: r.get(k) for k in ("ok", "solver", "generation", "output_fingerprint", "error")}))
 
 
-def build_candidate(args, out):
+def build_candidate(args, out, head, state):
     env = dict(os.environ)
     env["DEFAULT_SOLVER"] = "Checked"
+    env.update(PETAD_GIT_COMMIT=head, PETAD_GIT_DIRTY=state)
     if args.builder:
         cmd = [str(args.builder), str(out)] + ([str(args.fast_header)] if args.fast_header else [])
     else:
-        line = f"DEFAULT_SOLVER=Checked {msys(REPO / 'build_dev.sh')} {msys(out)}" + (f" {msys(args.fast_header)}" if args.fast_header else "")
-        cmd = [str(args.bash), "-lc", line]
+        cmd = [str(args.bash), "-l", msys(REPO / "build_dev.sh"), msys(out)]
+        if args.fast_header:
+            cmd.append(msys(args.fast_header))
     log(f"候補をビルド: {out.name}（起動時の方式 checked）")
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=args.build_timeout, errors="replace")
@@ -345,6 +347,14 @@ def build_candidate(args, out):
         stop(f"ビルドを実行できなかった: {e}")
     if r.returncode or not out.is_file():
         stop(f"ビルド失敗 {out.name}:\n{r.stdout[-3000:]}\n{r.stderr[-3000:]}")
+
+
+def run_e2e(candidate, work):
+    log("小規模 E2E（expected.json と照合）")
+    with open(work / "e2e.log", "wb") as output:
+        subprocess.run([sys.executable, "-X", "utf8", str(REPO / "test/e2e/run.py"),
+                        "--petad", str(candidate.resolve()), "--work", str(work / "e2e")],
+                       stdout=output, stderr=subprocess.STDOUT, check=True)
 
 
 def run_oracle(args, work, name_in, name_out):
@@ -369,12 +379,12 @@ def run_oracle(args, work, name_in, name_out):
 def git_state():
     def git(*a):
         try:
-            return subprocess.run(["git", "-c", "safe.directory=*", "-C", str(REPO)] + list(a), capture_output=True, text=True, timeout=120).stdout.strip()
-        except (OSError, subprocess.TimeoutExpired):
-            return ""
+            return subprocess.run(["git", "-C", str(REPO)] + list(a), capture_output=True, text=True, timeout=120, check=True).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return None
     head = git("rev-parse", "HEAD")
     dirty = git("status", "--porcelain", "--untracked-files=no")
-    return head, ("unknown" if not head else "dirty" if dirty else "clean")
+    return head or "", ("unknown" if not head or dirty is None else "dirty" if dirty else "clean")
 
 
 def main():
@@ -453,9 +463,12 @@ def validate(args, work, snapshot, previous, head, state, free):
 
     # 2. 候補のビルド。以後、この1個だけを検証する。
     candidate = work / CANDIDATE_NAME
-    build_candidate(args, candidate)
+    build_candidate(args, candidate, head, state)
     candidate_sha = sha256(candidate)
     log(f"候補 {candidate.name} SHA-256 {candidate_sha}")
+    if WINDOWS:
+        run_e2e(candidate, work)
+        v.check("候補: Windows 小規模 E2E 完了", True)
 
     # 3. 入力を写す。
     inp, before = work / "input.ybb", work / "previous.ybb"

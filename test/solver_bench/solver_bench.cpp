@@ -9,7 +9,8 @@
 //
 // 形の目安（本番 2026-12）: 局面あたり約7.6手、うち内部手約1.9。王手局面は少数、千日手の循環も少数。
 // 合成なので、絶対値ではなく方式どうしの比を見る。
-// 終わりに、グラフを作った後の確保量と、ピークの確保量（Windows の commit）を出す。1方式ずつ別に走らせれば、方式ごとの増分が分かる。
+// 終わりに、グラフを作った後の確保量と、ピークの確保量を出す（Windows は commit、Linux は常駐量 VmRSS / VmHWM）。
+// 1方式ずつ別に走らせれば、方式ごとの増分が分かる。
 #include "peta_shock_solver.h"
 #include "solve_pipeline.h"
 // 高速版は既定で本番と同じ src/petad_fast_solver.h。候補の比較では PETAD_HAVE_FAST か PETAD_FAST_SOLVER で差し替える。
@@ -38,6 +39,19 @@ static void commit_mb(double& now, double& peak) {
 	PROCESS_MEMORY_COUNTERS c{};
 	GetProcessMemoryInfo(GetCurrentProcess(), &c, sizeof(c));
 	now = c.PagefileUsage / 1048576.0; peak = c.PeakPagefileUsage / 1048576.0;
+}
+#elif defined(__linux__)
+#include <fstream>
+static void commit_mb(double& now, double& peak) {
+	now = peak = 0;
+	std::ifstream status("/proc/self/status");
+	std::string key;
+	double kb;
+	while (status >> key) {
+		if (key == "VmRSS:" && status >> kb) now = kb / 1024.0;
+		else if (key == "VmHWM:" && status >> kb) peak = kb / 1024.0;
+		else status.ignore(4096, '\n');
+	}
 }
 #else
 static void commit_mb(double& now, double& peak) { now = peak = 0; }

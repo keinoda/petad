@@ -21,7 +21,11 @@ case "$HEAD" in
          if [ -f "$GITDIR/$REF" ]; then HEAD=$(tr -d '\r' < "$GITDIR/$REF"); else HEAD=$(grep " $REF\$" "$GITDIR/packed-refs" | cut -d' ' -f1); fi ;;
 esac
 [ "$LOCK" = "$HEAD" ] || { echo "upstream HEAD $HEAD != upstream.lock $LOCK" >&2; exit 1; }
-cmp -s "$SRC/book/peta_shock_solver.h" "$HERE/solver/upstream/peta_shock_solver.h" || { echo "solver header differs from upstream" >&2; exit 1; }
+expected=$(grep -o '"sha256": "[0-9a-f]\{64\}"' "$HERE/upstream.lock" | cut -d'"' -f4)
+for header in "$SRC/book/peta_shock_solver.h" "$HERE/solver/upstream/peta_shock_solver.h"; do
+  actual=$(sha256sum < "$header" | cut -c1-64)
+  [ "$actual" = "$expected" ] || { echo "$header differs from upstream.lock" >&2; exit 1; }
+done
 FLAGS='-std=c++17 -fpermissive -DHASH_KEY_BITS=128 -O3 -ffast-math -DNDEBUG -Wno-unused-parameter -DUNICODE -DMATERIAL_LEVEL=1 -DTARGET_CPU="AVX2" -DUSE_AVX2 -DUSE_BMI2 -mbmi -mbmi2 -mavx2 -march=corei7-avx -DYANEURAOU_ENGINE_MATERIAL -flto'
 [ $# -ge 1 ] || { echo "usage: [DEFAULT_SOLVER=Ref|Fast|Checked] build_dev.sh OUT.exe [FAST_HEADER]" >&2; exit 1; }
 OUT=$1

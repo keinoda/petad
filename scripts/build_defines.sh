@@ -10,10 +10,12 @@ petad_build_defines() {
   local repo=$1 fast=$2 compiler=$3 flags=$4
   local commit=${PETAD_GIT_COMMIT:-} state=${PETAD_GIT_DIRTY:-}
   if [ -z "$commit" ]; then
-    if command -v git >/dev/null 2>&1 && git -c safe.directory='*' -C "$repo" rev-parse HEAD >/dev/null 2>&1; then
-      commit=$(git -c safe.directory='*' -C "$repo" rev-parse HEAD)
+    if command -v git >/dev/null 2>&1 && commit=$(git -C "$repo" rev-parse HEAD 2>/dev/null); then
       if [ -z "$state" ]; then
-        if [ -z "$(git -c safe.directory='*' -C "$repo" status --porcelain --untracked-files=no 2>/dev/null)" ]; then state=clean; else state=dirty; fi
+        local changes
+        if changes=$(git -C "$repo" status --porcelain --untracked-files=no); then
+          if [ -z "$changes" ]; then state=clean; else state=dirty; fi
+        fi
       fi
     elif [ -f "$repo/.git/HEAD" ]; then
       local head ref

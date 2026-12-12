@@ -1,0 +1,315 @@
+# ybb_sha256 71bf16d6c68b9857f828943d4cfe083e5c580904a6464f9266717c9b1026890f
+# 小さな局面の試験。逆算（親局面の探索）の手の類型、反転形の入れ替え、同点の並び、値の端などを、
+# snapshot a → b の差分更新と b → a の戻しで確かめる。出どころは docs/analysis/fable-r2-synthesis.md の
+# §2.2（類型別の回帰用局面）、§2.6、§2.7。書式は ybb.py の冒頭。局面と指し手の合法性は gen_fixture check で確かめてある。
+
+# 成って成駒を取る（取った駒は生の歩で持ち駒になる）
+case retro-promote-capture
+expect added=1 deleted=0 modified=0 reconverted=2
+snapshot a
+sfen 4k4/9/6+p2/9/9/9/9/1B7/4K4 b - 1
+ 8h3c+ 100
+ 5i5h -30
+snapshot b
+sfen 4k4/9/6+p2/9/9/9/9/1B7/4K4 b - 1
+ 8h3c+ 100
+ 5i5h -30
+sfen 4k4/9/6+B2/9/9/9/9/9/4K4 w P 2
+ 5a5b -80
+ 5a6a 20
+
+# 駒打ち
+case retro-drop
+expect added=1 deleted=0 modified=0 reconverted=2
+snapshot a
+sfen 4k4/9/9/9/9/9/9/9/4K4 b G 1
+ G*5b 300
+ 5i5h 0
+snapshot b
+sfen 4k4/9/9/9/9/9/9/9/4K4 b G 1
+ G*5b 300
+ 5i5h 0
+sfen 4k4/4G4/9/9/9/9/9/9/4K4 w - 2
+ 5a5b -200
+
+# 角の不成（同じ升へ成る手は leaf のまま）
+case retro-bishop-unpromoted
+expect added=1 deleted=0 modified=0 reconverted=2
+snapshot a
+sfen 4k4/9/9/9/9/9/9/1B7/4K4 b - 1
+ 8h3c 50
+ 8h3c+ 60
+snapshot b
+sfen 4k4/9/9/9/9/9/9/1B7/4K4 b - 1
+ 8h3c 50
+ 8h3c+ 60
+sfen 4k4/9/6B2/9/9/9/9/9/4K4 w - 2
+ 5a5b 10
+
+# 不成で成駒を取る
+case retro-capture-promoted
+expect added=1 deleted=0 modified=0 reconverted=2
+snapshot a
+sfen 4k4/9/7+b1/9/9/9/9/7R1/4K4 b - 1
+ 2h2c 500
+ 2h2c+ 400
+snapshot b
+sfen 4k4/9/7+b1/9/9/9/9/7R1/4K4 b - 1
+ 2h2c 500
+ 2h2c+ 400
+sfen 4k4/9/7R1/9/9/9/9/9/4K4 w B 2
+ 5a5b -400
+
+# 生駒を取る（成る手と成らない手。子は成らないほうだけ）
+case retro-capture
+expect added=1 deleted=0 modified=0 reconverted=2
+snapshot a
+sfen 4k4/9/7p1/9/9/9/9/7R1/4K4 b - 1
+ 2h2c 250
+ 2h2c+ 260
+snapshot b
+sfen 4k4/9/7p1/9/9/9/9/7R1/4K4 b - 1
+ 2h2c 250
+ 2h2c+ 260
+sfen 4k4/9/7R1/9/9/9/9/9/4K4 w P 2
+ 5a5b -240
+ 5a4b -200
+
+# 桂
+case retro-knight
+expect added=1 deleted=0 modified=0 reconverted=2
+snapshot a
+sfen 4k4/9/9/9/9/9/9/9/1N2K4 b - 1
+ 8i7g 30
+ 8i9g 20
+snapshot b
+sfen 4k4/9/9/9/9/9/9/9/1N2K4 b - 1
+ 8i7g 30
+ 8i9g 20
+sfen 4k4/9/9/9/9/9/2N6/9/4K4 w - 2
+ 5a5b 0
+
+# 親が後手番で保存されている
+case retro-white-parent
+expect added=1 deleted=0 modified=0 reconverted=2
+snapshot a
+sfen 4k4/7b1/9/9/9/9/2+P6/9/4K4 w - 1
+ 2b7g+ 700
+ 2b7g 650
+snapshot b
+sfen 4k4/7b1/9/9/9/9/2+P6/9/4K4 w - 1
+ 2b7g+ 700
+ 2b7g 650
+sfen 4k4/9/9/9/9/9/2+b6/9/4K4 b p 2
+ 5i5h -600
+
+# 子を1つ足す。親の 7g7f が leaf（100, depth 0）から内部の手（80, depth 1）に変わる
+case add-child
+expect added=1 deleted=0 modified=0 reconverted=2
+snapshot a
+sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1
+ 7g7f 100
+ 2g2f 50
+snapshot b
+sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1
+ 7g7f 100
+ 2g2f 50
+sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 2
+ 3c3d -80
+
+# 子を反転形（先手番）の保存に入れ替える。グラフは同じで、PackedSfen だけが変わる
+case flip-swap
+expect added=1 deleted=1 modified=0 reconverted=2
+snapshot a
+sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1
+ 7g7f 100
+ 2g2f 50
+sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 2
+ 3c3d -80
+ 8c8d -120
+snapshot b
+sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1
+ 7g7f 100
+ 2g2f 50
+sfen lnsgkgsnl/1r5b1/pppppp1pp/6p2/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 2
+ 7g7f -80
+ 2g2f -120
+
+# 同じ snapshot を apply する
+case no-change
+expect added=0 deleted=0 modified=0 reconverted=0
+snapshot a
+sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1
+ 7g7f 100
+ 2g2f 50
+sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 2
+ 3c3d -80
+ 8c8d -120
+snapshot b
+sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1
+ 7g7f 100
+ 2g2f 50
+sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 2
+ 3c3d -80
+ 8c8d -120
+
+# 評価値だけが変わる
+case value-change
+expect added=0 deleted=0 modified=1 reconverted=1
+snapshot a
+sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1
+ 7g7f 100
+ 2g2f 50
+sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 2
+ 3c3d -80
+ 8c8d -120
+snapshot b
+sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1
+ 7g7f 100
+ 2g2f 150
+sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 2
+ 3c3d -80
+ 8c8d -120
+
+# 手数だけが変わる
+case ply-change
+expect added=0 deleted=0 modified=1 reconverted=1
+snapshot a
+sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1
+ 7g7f 100
+ 2g2f 50
+sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 2
+ 3c3d -80
+ 8c8d -120
+snapshot b
+sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1
+ 7g7f 100
+ 2g2f 50
+sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 40
+ 3c3d -80
+ 8c8d -120
+
+# 孫を足す。P0 は作り直しの対象でも値の変化でもないが、出力の depth が 1 から 2 に変わる
+case depth-change
+expect added=1 deleted=0 modified=0 reconverted=2
+snapshot a
+sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1
+ 7g7f 50
+sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 2
+ 3c3d -50
+snapshot b
+sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1
+ 7g7f 50
+sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 2
+ 3c3d -50
+sfen lnsgkgsnl/1r5b1/pppppp1pp/6p2/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL b - 3
+ 2g2f 50
+
+# 同じ値の30手。入力の並びだけを逆にする
+case tie-order
+expect added=0 deleted=0 modified=1 reconverted=1
+snapshot a
+sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1
+ 1g1f 50
+ 2g2f 50
+ 3g3f 50
+ 4g4f 50
+ 5g5f 50
+ 6g6f 50
+ 7g7f 50
+ 8g8f 50
+ 9g9f 50
+ 1i1h 50
+ 9i9h 50
+ 3i3h 50
+ 3i4h 50
+ 7i7h 50
+ 7i6h 50
+ 4i3h 50
+ 4i4h 50
+ 4i5h 50
+ 6i5h 50
+ 6i6h 50
+ 6i7h 50
+ 5i4h 50
+ 5i5h 50
+ 5i6h 50
+ 2h1h 50
+ 2h3h 50
+ 2h4h 50
+ 2h5h 50
+ 2h6h 50
+ 2h7h 50
+sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 2
+ 3c3d -50
+snapshot b
+sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1
+ 2h7h 50
+ 2h6h 50
+ 2h5h 50
+ 2h4h 50
+ 2h3h 50
+ 2h1h 50
+ 5i6h 50
+ 5i5h 50
+ 5i4h 50
+ 6i7h 50
+ 6i6h 50
+ 6i5h 50
+ 4i5h 50
+ 4i4h 50
+ 4i3h 50
+ 7i6h 50
+ 7i7h 50
+ 3i4h 50
+ 3i3h 50
+ 9i9h 50
+ 1i1h 50
+ 9g9f 50
+ 8g8f 50
+ 7g7f 50
+ 6g6f 50
+ 5g5f 50
+ 4g4f 50
+ 3g3f 50
+ 2g2f 50
+ 1g1f 50
+sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 2
+ 3c3d -50
+
+# 評価値の端（±32000 を超える値は切り詰められる）と、詰みの値の伝播
+case value-limits
+expect added=1 deleted=0 modified=1 reconverted=3
+snapshot a
+sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1
+ 7g7f 32767
+ 2g2f -32768
+ 5i5h 32000
+sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 2
+ 3c3d 31999
+ 8c8d -32000
+snapshot b
+sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1
+ 7g7f 32767
+ 2g2f -32768
+ 5i5h 31999
+sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 2
+ 3c3d 31999
+ 8c8d -32000
+sfen lnsgkgsnl/1r5b1/pppppp1pp/6p2/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL b - 3
+ 2g2f -32000
+ 6i7h 32000
+
+# 同じ手が2回ある入力（先に書いたほうが使われる）
+case duplicate-move
+expect added=0 deleted=0 modified=1 reconverted=1
+snapshot a
+sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1
+ 7g7f 100
+ 7g7f -100
+ 2g2f 50
+snapshot b
+sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1
+ 2g2f 50
+ 7g7f -100
+ 7g7f 100

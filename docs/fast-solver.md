@@ -36,11 +36,38 @@
 | 既定（王手 3%、戻り 0.2%） | 19.9秒 | 0.96秒 | 311MB → 79MB |
 | 王手 10%、戻り 5%、同点多め（core 272） | 15.9秒 | 0.80秒 | 312MB → 80MB |
 
-## まだ確かめていないこと
+## 確かめたこと（2026-12-09、Linux・clang++ 18.1.3 / g++ 13.3）
 
-- 本番の clang ビルド（`build_dev.sh`）。X3 では MSVC の構文確認と試験だけ。
-- 本番規模の実データ（2,480万局面）での oracle とのバイト一致と、実際の秒数。`scripts/validate_on_shogi.cmd` を SHOGI で、採掘を止めて動かす。
+クラウドの Linux（4コア）で確かめた。SHOGI の MSYS2 の clang とは版が違う。petad と oracle は `-flto` なしでビルドし、`test/e2e` だけは `-flto` 付きのビルドでも通した。
+
+突き合わせ試験 `test/solver_diff`（`CXX=clang++ test/stress_candidate.sh`。乱数の分布が標準ライブラリで違うので、X3 とは別の入力になる）:
+
+| ビルド | 件数 | 結果 |
+|---|---|---|
+| clang++、本番と同じ最適化フラグ（`-O3 -ffast-math -march=corei7-avx` など、`-flto` も）、seed 21・22 | 124.0万 | 一致 |
+| 同じフラグに `-DPETAD_FAST_PARANOID`、seed 23 | 62.0万 | 一致（省いた検査は一度も失敗しない） |
+| g++、`-O1 -fsanitize=address,undefined -D_GLIBCXX_ASSERTIONS`、seed 31 | 3.7万 | 一致。sanitizer の報告なし |
+
+上の2行（186.1万件）は、解けた入力のうち、王手循環の core があるもの 約12.4万件、同点の制限があるもの 約5.2万件、signed depth の戻し経路を通るもの 2,952件を含む。`solver_diff` と `solver_bench` は、g++ と clang++ の `-Wall -Wextra` で警告が出ない。
+
+petad 全体（`src/petad.cpp` を clang++ で mingw 向けにビルドし、wine で動かした。oracle は同じ commit のやねうら王を Linux 向けにビルドしたもの。手順は `test/e2e/setup_linux.sh`）:
+
+| 試験 | 規模 | 結果 |
+|---|---|---|
+| `test/e2e`（小さな局面16組、生成した定跡3本、失敗の経路） | 1,601項目 | 全部通過。ref / safe / fast / checked のどの方式でも、出力は oracle とバイト一致 |
+| 同じ試験を、petad も oracle も `-flto` 付きでビルドして（`FLAGS_EXTRA=-flto test/e2e/setup_linux.sh`） | 1,601項目 | 全部通過。oracle の出力は `-flto` なしのものと同じ（expected.json と一致） |
+| 生成器（`test/e2e/gen_fixture.cpp`）で作った定跡を load → ref で solve → write、fast は solve-compare | 229本、計39.3万局面（1本 400〜3,000局面） | 全部、出力が oracle とバイト一致し、fast は ref と一致。224本に depth が 9999 に飽和する局面、163本に王手循環の core、3本に同点の制限がある |
+| 不具合の注入（1か所ずつ壊してビルドし、e2e に通す） | petad.cpp に14種、高速版 solver に4種 | petad.cpp の14種は全部 e2e が検出。高速版は2種を検出 |
+
+高速版に注入した残りの2種（正値循環による同点の制限を外す、signed depth の戻し経路で方策を保証手に戻さない）は、e2e の定跡では通らない経路なので検出できない。どちらも `solver_diff` は最初の段（random、12局面）で不一致を出す。solver を変えたときは `solver_diff` が要る。
+
+## Windows 実機での追加検証（2026-12-13）
+
+認定対象は ec88397 の Checked バイナリのみ。MSYS2 clang 22.1.8、LTO 有効。24,812,661 局面で全量・差分・異常時の出力が oracle と一致した。[実測と適用範囲](reports/windows-20261213.md)。
+
+## 引き続き未確認の経路
 - 「Conflicting positive guarantees」「Cannot interrupt own checks」の経路。生成器では reference でも一度も起きない。
+- 実際の局面のグラフで、signed depth の戻し経路、depth が 9999 に届く長い一本道、双方が王手を続ける循環を通ること。e2e の定跡には無い（前の2つは `solver_diff` の合成グラフにはある）。
 
 ## 本番への入れ方
 
