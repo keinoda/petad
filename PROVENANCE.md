@@ -1,4 +1,8 @@
-# 初回コミットの出どころ
+# 出どころ
+
+各ファイルの出どころと、公開版（このリポジトリ）を作るときに行ったことの記録。
+
+## 初回コミット
 
 初回コミットは、2026-12-08 時点で本番に使われている petad の中身をそのまま写したもの。
 本番機（SHOGI）の作業フォルダー（以下 `$YOSC`）から取った。
@@ -6,12 +10,12 @@
 | リポジトリ内 | 元の場所 | SHA-256 |
 |---|---|---|
 | src/petad.cpp | tools/petad/petad.cpp（2026-11-04 02:45） | 5f48b034eb6e5da710d02b9605a85ca1319710c6595583f39b1529be56114b58 |
-| build.sh（初回のみ。現在は開発用ラッパー） | tools/petad/build.sh | d65af0a9e29d15be9f80e00c0b11e7b91bd77657fbfc8aad1928d2ad394cf927 |
+| build.sh（初回のみ。現在は開発用ラッパー） | tools/petad/build.sh | d65af0a9e29d15be9f80e00c0b11e7b91bd77657fbfc8aad1928d2ad394cf927（元のファイルの値。公開版ではパスの行を置き換えたので一致しない） |
 | tools/drive.py | tools/petad/drive.py | 8255db9ab17fb81171af9355df86e46bcf72eba02148f3f06f16684b493c0589 |
 | tools/load_test.py | tools/petad/load_test.py | ce6953535adc9ca4ee6f2f21692ae9b97be6eaa060838ef473f484c0156d5391 |
 | tools/make_variant.py | tools/petad/make_variant.py | 02c3682d509fbb82b0a2dead75052cbc848fab9726d947ef63f86c2ae975eb17 |
 | solver/upstream/peta_shock_solver.h | upstream/YaneuraOu/source/book/peta_shock_solver.h（0f42139） | 23120b611b4b80e2742d64caed67333a595a794b9694af7cd8babe6f384edf64 |
-| docs/*.md, docs/reports/* | YOSC 直下と reports/ | — |
+| docs/*.md, docs/reports/petad-tests-20261027.md | YOSC 直下と reports/ | — |
 | docs/analysis/fable-r2-synthesis.md | Fable 5.2 による検討24件の統合（2026-12-06） | — |
 
 本番のバイナリ（リポジトリには入れない）:
@@ -28,7 +32,71 @@ oracle との全量一致の記録は 2026-10-27 のもの（docs/reports/petad-
 
 | リポジトリ内 | 出どころ |
 |---|---|
-| src/petad_fast_solver.h | Fable 5.2 の3回目（2026-12-08）の候補 r3-bold-2 をそのまま（`solver/fast/candidates/r3-bold-2.h` と同じ）。選定の根拠は docs/fast-solver.md |
+| src/petad_fast_solver.h | Fable 5.2 の3回目（2026-12-08）の候補 r3-bold-2 をそのまま（SHA-256 88b60f8ff99d4be1680952528272b8d992493c483c281c2f7f80c8a5075abfcd）。選定の根拠は docs/fast-solver.md |
 | src/platform.h、fast_check.h、output_compare.h、fingerprint.h、graph_io.h、ledger.h、build_info.h、packed_sfen_check.h | 2026-12-12 の checked 方式の改良で新しく書いたもの（docs/reports/checked-hardening-20261212.md）。src/petad.cpp は 11-04 版に、この改良の変更を加えたもの。Ref の solve の手順（solve_pipeline.h の solve_reference）と solver/upstream は変えていない |
 | test/fast_check_test、test/graph_replay、test/integration、test/linux、test/tools、scripts/fast_migration_report.py、scripts/build_defines.sh | 同じ改良で加えた試験と道具 |
-| test/e2e/ | e54dd1c 系列から統合。small.txt は手書き、ほかは gen_fixture.cpp で生成。expected.json は固定した upstream の Linux oracle の出力ハッシュ。apply 失敗後は Checked の再計算禁止仕様に合わせた。 |
+| test/e2e/ | 開発用リポジトリの e54dd1c 系列から統合。small.txt は手書き、ほかは gen_fixture.cpp で生成。expected.json は固定した upstream の Linux oracle の出力ハッシュ。apply 失敗後は Checked の再計算禁止仕様に合わせた。 |
+
+## 公開版について
+
+このリポジトリは、非公開の開発用リポジトリ `petad_dev` の内容を、公開のために整理したもの。
+
+### 履歴
+
+開発用リポジトリの25コミットを、節目ごとの8コミットにまとめ直した。各コミットの中身は、開発用リポジトリの
+対応するコミットの中身から、下の「含めなかったもの」を除き、「置き換えたもの」を置き換えたもの。
+コミットの日時は、対応する開発用コミットの日時。
+
+設計資料と検証記録に出てくるコミット ID は、開発用リポジトリのもの。対応は次のとおり。
+
+| 開発用リポジトリ | このリポジトリ | 内容 |
+|---|---|---|
+| a57bc16 | 408ee2f | 本番で稼働していた petad（2026-11-04 版）の取り込み |
+| a2e14c9 | a847d4d | solve の手順の切り出し、失敗後に旧世代を書き出す経路の除去 |
+| ad24f88 | 3a93432 | 突き合わせ試験の強化、合成ベンチ、全量検証スクリプト |
+| fd5154a | 75881b7 | 高速版 solver の組み込みと方式の選択 |
+| d683ce0、d312a20 | af167c3 | Checked: Fast を別プロセスで検査（d312a20 は d683ce0 に報告を足したもの） |
+| 9b6603f、ec88397 | 270129d | メモリ上限・時間枠・移行判定の見直し（ec88397 は 9b6603f に報告を足したもの）。Windows 実機で認定を受けた版 |
+| e54dd1c、fd77c85 | f30a2c1 | 小規模 E2E の統合（e54dd1c の系列）、開発ビルドと本番配備の分離、認定の記録 |
+
+`src/` と `solver/upstream/` は開発用リポジトリと同じバイトのままで、ビルドに埋め込まれるソースの指紋
+（`PETAD_SOURCE_SHA256`）は、認定を受けた ec88397 と同じ
+`6e380ef6a23f9dd592d4a41b9a9571100e2ee228225b25cf5a22b0c68c95919f` になる。
+ただし、埋め込まれる commit はこのリポジトリのものに変わるので、実行ファイルは認定されたものと同じにはならない。
+このリポジトリからビルドした実行ファイルは、改めて検証する（README の「全量検証と認定」）。
+
+### 含めなかったもの
+
+| 開発用リポジトリ内 | 内容 | 理由 |
+|---|---|---|
+| analysis/ | 高速版 solver を生成 AI に依頼したスクリプトと、その入力・状態・生の出力 | 作業の過程の記録で、製品と検証には使わない |
+| solver/fast/candidates/ | 高速版の候補ヘッダー5本 | 採用した r3-bold-2 は `src/petad_fast_solver.h` と同じ。ほかは採用しなかった |
+| docs/reports/peta-phase-timing-20261027.log、petad-loadtest-20261027.json | 2026-10-27 の計測のログ | 個人の環境のパスを含む。要点は docs/INCREMENTAL_PETA_DESIGN.md と docs/reports/petad-tests-20261027.md にある |
+
+このため、資料の中に、このリポジトリに無いファイルへの参照が残っている（上の3つと、本番機の作業フォルダーの中の
+`tools/petad/`、`runtime/`、`reports/` など）。資料は書かれた時点の内容のままにしてある。
+
+### 置き換えたもの
+
+個人の環境に固有のパスを、環境変数や一般的な書き方に置き換えた。動作に関わるのは、既定の場所が無くなり、
+環境変数の設定が必須になった点だけである。
+
+| ファイル | 置き換え |
+|---|---|
+| build.sh（初回〜）、build_dev.sh | 作業フォルダーの既定のパス → 環境変数 `YOSC`（必須） |
+| scripts/validate_on_shogi.py | 同じく `YOSC`。未設定で既定の場所が要るときは、始める前に止まる |
+| scripts/validate_on_shogi.cmd | Python の絶対パス → 環境変数 `PY`（既定は `py`） |
+| test/linux/build_linux.sh | やねうら王の作業コピーの既定のパス → 環境変数 `YANEURAOU`（必須） |
+| upstream.lock | `checkout` の値を `$YOSC/upstream/YaneuraOu` に（この項目はスクリプトからは読まれない） |
+| README.md、PROVENANCE.md | 作業フォルダーのパスの記述を `$YOSC` に |
+| docs/analysis/fable-r2-synthesis.md | 冒頭の生成時の注記（1行のコメント）を削除 |
+
+最後のコミット（公開に向けた整理）で、LICENSE の追加、README とこの文書の書き直し、含めなかったファイルへの
+参照の整理（docs/fast-solver.md、test/eval_candidates.sh、test/stress_candidate.sh、.gitignore、.gitattributes）、
+build_dev.sh での `YOSC` の Windows 形式のパスの受け付けを行った。これらの変更後のスクリプトは、Linux 上の試験
+（test/integration/test_validate.py）では確かめたが、Windows 実機ではまだ動かしていない。
+
+## ライセンス
+
+GNU General Public License version 3（LICENSE）。やねうら王（GPL v3）のソースを取り込んでビルドし、
+`solver/upstream/peta_shock_solver.h` はその写しである。

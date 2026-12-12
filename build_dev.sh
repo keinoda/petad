@@ -1,15 +1,17 @@
 #!/bin/bash
-# petad_dev の petad を、oracle と同じ upstream の obj・同じ条件でビルドする。本番の runtime/petad は触らない。
+# petad を、oracle と同じ upstream の obj・同じ条件でビルドする。本番の runtime/petad は触らない。
 #   [DEFAULT_SOLVER=Ref|Fast|Checked] build_dev.sh OUT.exe [FAST_HEADER]
 # 高速版 solver は src/petad_fast_solver.h を組み込む。FAST_HEADER を渡すと、代わりにそのヘッダーを使う（候補の比較用）。
 # DEFAULT_SOLVER は起動時の solve の方式（GUI は指定しないので、本番はこれで解く）。既定は Ref。
-# SHOGI の MSYS2 で動かす。やねうら王の作業コピーが upstream.lock の commit であることを確かめてからビルドする。
+# 本番機の MSYS2 で動かす。やねうら王の作業コピーが upstream.lock の commit であることを確かめてからビルドする。
+#   YOSC=<upstream/YaneuraOu と runtime を持つフォルダー>（必須。Windows の書き方 C:\... でもよい）
 # 版の識別情報（git の commit、ソースの SHA-256、高速版の識別子）を exe に埋め込む（scripts/build_defines.sh）。
 # このファイルの改行は LF のままにすること（CRLF だと bash が動かない）。
 set -euo pipefail
 export PATH=/mingw64/bin:/usr/bin:$PATH
 HERE=$(cd "$(dirname "$0")" && pwd)
 YOSC=${YOSC:?set YOSC to the folder that holds upstream/YaneuraOu and runtime}
+if command -v cygpath >/dev/null 2>&1; then YOSC=$(cygpath -u "$YOSC"); fi
 SRC=$YOSC/upstream/YaneuraOu/source
 OBJ=$YOSC/upstream/YaneuraOu/obj-material128
 LOCK=$(grep -o '"commit": "[0-9a-f]*"' "$HERE/upstream.lock" | head -1 | grep -o '[0-9a-f]\{40\}')

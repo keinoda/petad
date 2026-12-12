@@ -1,20 +1,18 @@
 # 本番・本家と同じバイトを保つ（SHA-256 で照合するため改行を変換しない）
 * -text
 # このリポジトリで書いたものは LF に固定する。Windows の道具が丸ごと CRLF に書き直しても、コミット時に LF へ戻る
-# （735b2e0 で petad.cpp などが全行 CRLF に変わり、本番版との差分が読めなくなっていた）。
-# 写し（tools/、solver/upstream/、docs の旧資料）と、生成物（src/petad_fast_solver.h、
-# solver/fast/candidates/、analysis/r3/）、.cmd（CRLF のまま）は上の規則のままにする。
+# 写し（tools/、solver/upstream/、docs の旧資料）と、生成物（src/petad_fast_solver.h）、
+# .cmd（CRLF のまま）は上の規則のままにする。
 /README.md text eol=lf
 /PROVENANCE.md text eol=lf
 /build_dev.sh text eol=lf
 /build.sh text eol=lf
 /scripts/*.sh text eol=lf
 /docs/fast-solver.md text eol=lf
-# 認定版 ec88397 のソース指紋を保持する（既存の CRLF を変換しない）。
+# 認定を受けた版のソース指紋を保持する（既存の CRLF を変換しない）。
 /src/petad.cpp -text
 /src/solve_pipeline.h text eol=lf
 /scripts/*.py text eol=lf
-/analysis/*.py text eol=lf
 /test/*.sh text eol=lf
 /test/**/*.sh text eol=lf
 /test/**/*.cpp text eol=lf

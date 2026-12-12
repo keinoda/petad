@@ -276,7 +276,7 @@ GUI は何も渡さないので、既定のままで動く。変えるときは�
 ### 入れる前
 
 1. 採掘を止める（検証は空きメモリ 12GB 以上を要求する）。
-2. `petad_dev` の作業コピーを、入れたい commit にする。未コミットの変更が無いこと。
+2. このリポジトリの作業コピーを、入れたい commit にする。未コミットの変更が無いこと。
 3. `scripts\validate_on_shogi.cmd` を実行する。終了まで待つ（oracle が本番規模で約10分、全体でその数倍）。
 4. 作業フォルダ（`C:\petad_work\<日時>\`）に `CERTIFIED.json` があることを確かめる。`NOT_CERTIFIED.json` なら入れない。`report.md` の不合格・省略の欄を見る。
 5. `CERTIFIED.json` の `candidate.sha256` を控える。

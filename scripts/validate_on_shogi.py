@@ -390,7 +390,9 @@ def git_state():
 def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")  # cp932 の画面で表せない字で落ちないように
-    yosc = Path(os.environ.get("YOSC") or r"C:\path\to\YOSC")
+    # 本番機の作業フォルダー（upstream/YaneuraOu と runtime を持つ）。場所の既定はここから決める。
+    yosc_env = os.environ.get("YOSC")
+    yosc = Path(yosc_env or "YOSC-is-not-set")
     ap = argparse.ArgumentParser(description="本番用の候補 exe（起動時 checked の petad）を全量で検証する。配備はしない。")
     ap.add_argument("--snapshot", type=Path, help="検証する snapshot（既定は backup の直近）")
     ap.add_argument("--previous", type=Path, help="apply の経路で先に load する snapshot（既定は backup の1つ前）")
@@ -416,6 +418,11 @@ def main():
     ap.add_argument("--builder", type=Path, help="build_dev.sh の代わりに使うビルド手順（BUILDER OUT [FAST_HEADER]。環境変数 DEFAULT_SOLVER=Checked）")
     args = ap.parse_args()
 
+    if not yosc_env:
+        needed = [("--backup", not (args.snapshot and args.previous)), ("--oracle", not args.skip_oracle), ("--production", not args.skip_production)]
+        missing = [name for name, used in needed if used and getattr(args, name[2:]) == ap.get_default(name[2:])]
+        if missing:
+            stop("環境変数 YOSC が設定されていない。YOSC を設定するか、" + "・".join(missing) + " を指定すること。")
     free = free_memory_gb()
     if free < args.min_free_gb:
         stop(f"空きメモリ {free:.1f}GB < {args.min_free_gb}GB。採掘を止めてから実行すること（本番に影響させないため）。")

@@ -1,7 +1,7 @@
 #!/bin/bash
 # 1本の候補ヘッダーを、長い突き合わせ試験（random を大きめまで・edge・chain）にかける。
 #   test/stress_candidate.sh HEADER [LABEL] [コンパイラの追加引数...]
-# 例: test/stress_candidate.sh solver/fast/candidates/r3-bold-2.h bold-2-paranoid /DPETAD_FAST_PARANOID
+# 例: test/stress_candidate.sh src/petad_fast_solver.h fast-paranoid /DPETAD_FAST_PARANOID
 # 結果は build/stress/<LABEL>.log。食い違いがあれば、その入力が build/stress/<LABEL>/ に書き出される。
 #   RANDOM_CASES（既定 100000）  SEEDS（既定 "21 22 23"）  EDGE_CASES（既定 100000）  CHAIN_CASES（既定 300）
 # 既定は X3 の MSVC（test/build_msvc.cmd）でビルドする。CXX を設定すると、そのコンパイラでビルドする

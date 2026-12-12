@@ -1,4 +1,4 @@
-# ビルド出力はリポジトリ直下のものだけ無視する（out/ と書くと analysis/r3/out/ まで消える）
+# ビルド出力はリポジトリ直下のものだけ無視する
 /build/
 /out/
 *.exe
@@ -8,6 +8,5 @@
 *.ilk
 *.ybb
 __pycache__/
-analysis/r3/preview.txt
 petad_checked_log/
 *.tmp

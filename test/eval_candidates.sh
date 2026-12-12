@@ -1,6 +1,6 @@
 #!/bin/bash
 # 高速版の候補ヘッダーを順に、突き合わせ試験（複数 seed）と合成ベンチにかける。
-#   test/eval_candidates.sh [HEADER...]   既定は solver/fast/candidates/*.h
+#   test/eval_candidates.sh [HEADER...]   既定は src/petad_fast_solver.h
 # 結果は build/eval/<名前>.log。最後に一覧を出す。
 #   CASES（既定 100000）  SEEDS（既定 "11 12 13"）  BENCH_N（既定 3000000）
 # 既定は X3 の MSVC でビルドする。CXX を設定すると、そのコンパイラでビルドする（stress_candidate.sh と同じ）。
@@ -11,7 +11,7 @@ SEEDS=${SEEDS:-"11 12 13"}
 BENCH_N=${BENCH_N:-3000000}
 mkdir -p build/eval
 headers=("$@")
-[ ${#headers[@]} -eq 0 ] && headers=(solver/fast/candidates/*.h)
+[ ${#headers[@]} -eq 0 ] && headers=(src/petad_fast_solver.h)
 summary=()
 for h in "${headers[@]}"; do
   name=$(basename "$h" .h)
