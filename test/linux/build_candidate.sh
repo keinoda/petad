@@ -1,5 +1,5 @@
 #!/bin/bash
-# scripts/validate_on_shogi.py の手順を Linux で試すための、候補 exe のビルド（build_dev.sh の代わり）。
+# scripts/validate_full.py の手順を Linux で試すための、候補 exe のビルド（build_dev.sh の代わり）。
 #   PETAD_LINUX_WORK=WORK [DEFAULT_SOLVER=Ref|Fast|Checked] build_candidate.sh OUT [FAST_HEADER]
 # WORK は test/linux/build_linux.sh WORK release を済ませた作業フォルダ（upstream の obj を使う）。
 set -euo pipefail
@@ -16,7 +16,7 @@ if [ -n "$FAST" ]; then EXTRA+=("-DPETAD_FAST_SOLVER=\"$FAST\""); FAST_FILE=$FAS
 petad_build_defines "$HERE" "$FAST_FILE" clang++ "$FLAGS"
 mkdir -p "$(dirname "$OUT")"
 clang++ $FLAGS "${EXTRA[@]}" "${PETAD_DEFINES[@]}" -I"$SRC" -I"$HERE/src" -c "$HERE/src/petad.cpp" -o "$OUT.o"
-OBJS=$(find "$WORK/obj-release" -name '*.o' ! -path "$WORK/obj-release/main.o" | sort)
-clang++ -o "$OUT" "$OUT.o" $OBJS $FLAGS -fuse-ld=lld -lpthread
+mapfile -t OBJS < <(find "$WORK/obj-release" -name '*.o' ! -path "$WORK/obj-release/main.o" | sort)
+clang++ -o "$OUT" "$OUT.o" "${OBJS[@]}" $FLAGS -fuse-ld=lld -lpthread
 rm -f "$OUT.o"
 echo "built $OUT"

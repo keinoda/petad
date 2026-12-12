@@ -166,7 +166,7 @@ def write_ybb(path, flags, records):
 
 
 def run_oracle(oracle, work, name_in, name_out, threads=2, timeout=3600):
-    """upstream の makebook peta_shock（scripts/validate_on_shogi.py と同じ命令列）。成功なら True。"""
+    """upstream の makebook peta_shock（scripts/validate_full.py と同じ命令列）。成功なら True。"""
     work = Path(work)
     commands = (f"usi\nsetoption name BookDir value {work.as_posix()}\n"
                 "setoption name BookFile value no_book\nsetoption name FlippedBook value true\n"

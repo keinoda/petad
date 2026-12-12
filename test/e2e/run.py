@@ -1,5 +1,5 @@
 """petad の e2e 回帰試験。小さな定跡（fixtures/*.txt）を petad に通し、出力を oracle と比べる。数十秒で終わる。
-本番の全量検証（scripts/validate_on_shogi.py。1時間ほど）の前に、手元で壊れていないことを確かめるためのもの。
+本番の全量検証（scripts/validate_full.py。1時間ほど）の前に、手元で壊れていないことを確かめるためのもの。
 全量検証の代わりにはならない（局面は数千で、実際の採掘データではない）。
 
   python test/e2e/run.py --petad PETAD.exe [--oracle YO-MATERIAL.exe] [--wine 起動用スクリプト]
@@ -7,7 +7,7 @@
 比べる相手:
   --oracle なし  expected.json に記録した oracle の出力の SHA-256（入力の SHA-256 ごと）
   --oracle あり  その場で oracle（makebook peta_shock）を動かした出力。expected.json の記録と違えば最後に注意を出す
-                 （petad の失敗にはしない。記録は Linux でビルドした oracle のものなので、SHOGI の oracle が
+                 （petad の失敗にはしない。記録は Linux でビルドした oracle のものなので、本番機の oracle が
                  基準になる。出力の同点の手の並びは std::sort の実装で決まるので、標準ライブラリが違えば変わり得る）
   --update       --oracle の結果で expected.json を書き直す（fixture や試験の中身を変えたとき）
 
@@ -21,7 +21,10 @@
   4. 失敗の経路: 壊れた入力や順序の違う命令を拒否すること、拒否のあとも state が変わらず、前の世代の出力を
      書き出さないこと、既にあるファイルへ write しないこと、.tmp を残さないこと。
 
-Linux では petad.exe を wine で動かす（--wine に、引数の exe を wine で起動するスクリプトを渡す。作り方は setup_linux.sh）。
+Linux では、Linux 用にビルドした petad と oracle（test/linux/build_linux.sh）をそのまま渡せる。Windows 用の exe を
+Linux で試すときは wine で動かす（--wine に、引数の exe を wine で起動するスクリプトを渡す。作り方は setup_linux.sh）。
+作業フォルダー（--work。既定は build/e2e）の下に一時フォルダーを作り、成功したら消す。
+--only が1つの試験にも当たらなければ失敗（終了コード 2）にする。
 """
 import argparse
 import os
@@ -107,7 +110,9 @@ class Tester:
         parent = (args.work or REPO / "build" / "e2e").resolve()
         parent.mkdir(parents=True, exist_ok=True)
         self.work = Path(tempfile.mkdtemp(prefix="run-", dir=parent))
-        self.launch = (shlex.split(args.wine) if args.wine else []) + [str(args.petad.resolve())]
+        # --wine はスクリプトのパス（空白があってもよい）。ファイルでなければ「命令 引数...」として分ける。
+        wine = [] if not args.wine else [args.wine] if Path(args.wine).is_file() else shlex.split(args.wine)
+        self.launch = wine + [str(args.petad.resolve())]
         self.table = json.loads(EXPECTED.read_text(encoding="utf-8")) if EXPECTED.exists() else {"entries": {}}
         self.entries = {}       # 今回使った入力の SHA-256 → {name, positions, output}
         self.oracle_out = {}    # 入力の SHA-256 → oracle の出力（--oracle のとき）
@@ -115,6 +120,7 @@ class Tester:
         self.trace = []         # 直近の命令と応答（失敗の報告用）
         self.checks = 0
         self.failures = []
+        self.selected = 0  # --only に当たった試験の数
         self.notes = []         # 失敗ではないが知らせること
         self.group = ""
         self.serial = 0
@@ -316,6 +322,7 @@ class Tester:
         for case in cases:
             if self.args.only and self.args.only not in f"{path.stem}/{case.name}":
                 continue
+            self.selected += 1
             self.begin(f"{path.stem}/{case.name}")
             self.pair(d, case.name, ybb.build_ybb(case.snapshots["a"]), ybb.build_ybb(case.snapshots["b"]), case.expect)
             self.end()
@@ -328,6 +335,7 @@ class Tester:
         name = path.stem
         if self.args.only and self.args.only not in name:
             return
+        self.selected += 1
         notes, cases = ybb.read_fixture(path)
         records = cases[0].records()
         a = ybb.build_ybb(records)
@@ -483,6 +491,7 @@ def main():
         if path.name != "small.txt":
             t.generated(path)
     if not args.only or args.only in "失敗の経路":
+        t.selected += 1
         t.failure_paths(ybb.read_fixture(HERE / "fixtures" / "small.txt")[1] if args.only else cases)
     if args.update:
         if any(e["output"] is None for e in t.entries.values()):
@@ -499,6 +508,9 @@ def main():
         print(f"注意（{len(t.notes)} 件。この oracle を基準にするなら --update で記録を書き直す）:")
         for note in t.notes[:10]:
             print("  " + note)
+    if args.only and not t.selected:
+        print(f"--only {args.only!r} に当たる試験が無い（名前は「small/<組の名前>」・fixtures の名前・「失敗の経路」）。何も確かめていない。")
+        sys.exit(2)
     if t.failures:
         print("失敗した項目:")
         for f in t.failures:

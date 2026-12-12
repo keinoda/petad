@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """petad の結合試験（Linux 上。mingw 版は wine 経由）。
+注意: 始めるときに作業フォルダの WORK/<variant>/ を丸ごと消す（rmtree）。--work には、消えて困るものの無い専用の場所を指定すること。
 
 本番のデータ・本番の exe には触れない。入力は test/tools/ybb_gen が作る合成 snapshot、
 正解は同じ入力を upstream の makebook peta_shock（oracle）に解かせた出力の SHA-256。
@@ -9,6 +10,23 @@
 
   --bin    test/linux/build_linux.sh が作った bin フォルダ
   --work   作業フォルダ（snapshot・oracle の結果は variant をまたいで使い回す）
+  --baseline  protocol の試験（改良前の petad と、応答の項目名・型・出力のバイト列を突き合わせる）に使う petad。無ければ SKIPPED。
+              使うのは「Fast を別プロセスで検査」を入れる直前のコミットの petad（Ref）。最初のコミットの petad だと、
+              失敗した load の後の solve・write を拒否しない（後で直した挙動）ので、その3項目が不合格になる。
+              そのコミットの petad.cpp は Windows 専用なので、mingw でビルドして wine で動かす包みを渡す
+              （WORK は build_linux.sh WORK release mingw を済ませたもの）:
+                OLD=$(git log --format=%H --grep='Fast を別プロセスで検査' | tail -1)~1
+                mkdir -p WORK/old && git archive "$OLD" src | tar -x -C WORK/old
+                x86_64-w64-mingw32-g++-posix <build_linux.sh の BASE のフラグ> -O2 -DPETAD_DEFAULT_SOLVER=Ref -IWORK/upstream/source \
+                    -c WORK/old/src/petad.cpp -o WORK/old/petad.o
+                x86_64-w64-mingw32-g++-posix -o WORK/old/petad_old.exe WORK/old/petad.o \
+                    $(find WORK/obj-mingw -name '*.o' ! -name main.o) -static -Wl,--stack,25000000 -lpthread -lpsapi
+                printf '#!/bin/sh\nexec env -i HOME="$HOME" PATH=/usr/bin:/bin WINEDEBUG=-all WINEPREFIX=%s %s %s "$@"\n' \
+                    "$PWD/WORK/it/wineprefix" "$(command -v wine64 || command -v wine)" "$PWD/WORK/old/petad_old.exe" > WORK/old/petad_old && chmod +x WORK/old/petad_old
+                → --baseline WORK/old/petad_old （--variant release で使う。最初の起動は wineprefix を作るので遅い）
+
+mingw（wine）: wine は環境変数 WINE、無ければ PATH の wine64・wine、無ければ /usr/lib/wine/wine64 を使う。
+disk_full の試験は小さな tmpfs を mount するので root が要る（root でなければ SKIPPED）。
 
 終了コード: 0 = 実行した検査がすべて合格 / 1 = 不合格あり / 2 = 使い方の誤り。
 実行しなかった試験は SKIPPED と表示し、合格には数えない。結果は WORK/<variant>/results.json にも書く。
@@ -81,7 +99,7 @@ class Ctx:
             self.memory_limit = False
         elif a.variant == "mingw":
             self.petad = self.bin / "petad_mingw.exe"
-            self.prefix = ["/usr/lib/wine/wine64"]
+            self.prefix = [os.environ.get("WINE") or shutil.which("wine64") or shutil.which("wine") or "/usr/lib/wine/wine64"]
             self.base_env = {"HOME": os.environ.get("HOME", "/root"), "PATH": "/usr/bin:/bin", "WINEDEBUG": "-all",
                              "WINEPREFIX": a.wineprefix or str(self.work / "wineprefix")}
             self.linux_native = False
@@ -1046,7 +1064,7 @@ def t_protocol(c):
     """既存の GUI が読む応答の項目が残っていること（元の petad の応答と項目名を突き合わせる）。"""
     base = Path(c.baseline) if c.baseline else None
     if not base or not base.exists() or not c.linux_native:
-        raise Skip("needs --baseline (the unmodified petad built for Linux)")
+        raise Skip("needs --baseline (the petad from before the isolated check; see the header of this file)")
     snaps = c.gen(f"mem-{c.positions}", positions=c.positions, generations=2, add=300, delete=300, modify=300, depth=1, cycles=10, seed=21)
     script = ["threads 3", f"load {snaps[0]}", "stats", "solve", "write {out}", f"apply {snaps[1]}", "verify-graph", "check-retro", "solve", "write {out}", "write {same}", "bogus",
               "load /no/such/file.ybb", "solve", "write {out}"]
@@ -1085,13 +1103,14 @@ def t_report(c):
     start = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
     now = "2026-02-01T00:00:00Z"   # 320 世代（2時間おき）の最後の行は 01-27。そこから 5 日後
 
-    def line(i, status="identical", label="1", fast="aaaa", positions=1000, seq=None, pid=None, source=None, peak=1 << 30, edit=None):
+    PIDS = {"book1": 101, "book2": 102, "book3": 103}   # label ごとの常駐プロセス（pid）
+    def line(i, status="identical", label="book1", fast="aaaa", positions=1000, seq=None, pid=None, source=None, peak=1 << 30, edit=None):
         t = (start + datetime.timedelta(hours=2 * i)).strftime("%Y-%m-%dT%H:%M:%SZ")
         ok = status == "identical"
         x = {"schema": 1, "time_utc": t, "label": label, "fast_solver": fast,
-             "daemon": {"pid": (int(label) if label.isdigit() else 1) if pid is None else pid, "started_utc": "2026-01-01T00:00:00Z", "seq": (i + 1) if seq is None else seq},
+             "daemon": {"pid": PIDS.get(label, 1) if pid is None else pid, "started_utc": "2026-01-01T00:00:00Z", "seq": (i + 1) if seq is None else seq},
              "build": {"version": "v", "git": "g", "git_state": "clean"},
-             "snapshot": {"source": source or f"C:/book_{label}/backup/s{i}.ybb", "positions": positions, "edges": 3 * positions,
+             "snapshot": {"source": source or f"C:/books/{label}/backup/s{i}.ybb", "positions": positions, "edges": 3 * positions,
                           "graph_fingerprint": f"{label}-{i:08x}", "file_fingerprint": f"f{i:08x}"},
              "ref": {"ok": True, "solve_s": 10.0, "output_fingerprint": f"o{i:08x}"},
              "fast": {"status": status, "identical": ok, "verified": status in ("identical", "mismatch"), "total_s": 3.0, "compared_positions": positions if ok else 0,
@@ -1112,59 +1131,59 @@ def t_report(c):
 
     def group(j, label):
         return [x for x in j["groups"] if x["label"] == label and x.get("current")][0]
-    req = ("--require-labels", "1,2,3")
-    good = {x: [line(i, label=x, pid=int(x)) for i in range(320)] for x in ("1", "2", "3")}
+    req = ("--require-labels", "book1,book2,book3")
+    good = {x: [line(i, label=x, pid=PIDS[x]) for i in range(320)] for x in ("book1", "book2", "book3")}
     code, j = run("good", good, *req)
     c.check(code == 0 and j["overall_eligible"] is True and all(g["eligible"] and g["consecutive_identical_unique_graphs"] == 320 and g["verified_positions"] == 320000
                                                                 and g["speedup_median"] == 5.0 for g in j["groups"]), "320 identical generations over 26 days for all three labels: eligible", j["groups"][0])
-    code, j = run("missing_label", {"1": good["1"], "2": good["2"]}, *req)
-    c.check(code == 1 and j["overall_eligible"] is False and j["missing_labels"] == ["3"], "a required label without a ledger: not eligible")
+    code, j = run("missing_label", {"book1": good["book1"], "book2": good["book2"]}, *req)
+    c.check(code == 1 and j["overall_eligible"] is False and j["missing_labels"] == ["book3"], "a required label without a ledger: not eligible")
     for status in ("mismatch", "crash", "timeout", "fast_error", "out_of_memory"):
         bad = dict(good)
-        bad["2"] = [line(0, status, "2", pid=2)] + [line(i, label="2", pid=2) for i in range(1, 400)]
+        bad["book2"] = [line(0, status, "book2", pid=PIDS["book2"])] + [line(i, label="book2", pid=PIDS["book2"]) for i in range(1, 400)]
         code, j = run("old_" + status, bad, *req, "--now", "2026-02-05T00:00:00Z")
-        g = group(j, "2")
+        g = group(j, "book2")
         c.check(code == 1 and g["eligible"] is False and g[status] == 1 and g["consecutive_identical"] == 399, f"one {status} long ago still disqualifies that fast solver", g["reasons"])
     for status in ("skipped", "setup_failed", "ref_failed"):
         bad = dict(good)
-        bad["3"] = [line(i, label="3", pid=3) for i in range(300)] + [line(300, status, "3", pid=3)] + [line(i, label="3", pid=3) for i in range(301, 400)]
+        bad["book3"] = [line(i, label="book3", pid=PIDS["book3"]) for i in range(300)] + [line(300, status, "book3", pid=PIDS["book3"])] + [line(i, label="book3", pid=PIDS["book3"]) for i in range(301, 400)]
         code, j = run("gap_" + status, bad, *req, "--now", "2026-02-05T00:00:00Z")
-        g = group(j, "3")
+        g = group(j, "book3")
         c.check(code == 1 and g["eligible"] is False and g["consecutive_identical"] == 99, f"an unverified generation ({status}) resets the consecutive count", g["reasons"])
-    code, j = run("short_period", {"1": [line(i // 100, label="1", seq=i + 1, edit=lambda x, i=i: x["snapshot"].update(graph_fingerprint=f"g{i}")) for i in range(400)]})
+    code, j = run("short_period", {"book1": [line(i // 100, label="book1", seq=i + 1, edit=lambda x, i=i: x["snapshot"].update(graph_fingerprint=f"g{i}")) for i in range(400)]})
     c.check(code == 1 and "日" in " ".join(j["groups"][0]["reasons"]), "400 generations within a few hours: the period criterion fails", j["groups"][0]["reasons"])
-    code, j = run("repeats", {"1": [line(i, label="1", edit=lambda x: x["snapshot"].update(graph_fingerprint="same")) for i in range(400)]}, "--now", "2026-02-05T00:00:00Z")
+    code, j = run("repeats", {"book1": [line(i, label="book1", edit=lambda x: x["snapshot"].update(graph_fingerprint="same")) for i in range(400)]}, "--now", "2026-02-05T00:00:00Z")
     c.check(code == 1 and j["groups"][0]["consecutive_identical_unique_graphs"] == 1, "re-solving the same graph does not count as new evidence", j["groups"][0]["reasons"])
-    code, j = run("new_fast", {"1": good["1"] + [line(321 + i, label="1", fast="bbbb", pid=9, seq=i + 1) for i in range(5)]})
+    code, j = run("new_fast", {"book1": good["book1"] + [line(321 + i, label="book1", fast="bbbb", pid=9, seq=i + 1) for i in range(5)]})
     cur = [g for g in j["groups"] if g["current"]]
     c.check(code == 1 and len(cur) == 1 and cur[0]["fast_solver"] == "bbbb" and cur[0]["generations"] == 5, "a new fast solver build starts from zero (the old record does not carry over)", cur)
-    code, j = run("incomplete", {"1": [line(i, label="1") for i in range(319)] + [line(319, label="1", edit=lambda x: x["fast"].update(compared_positions=999))]})
+    code, j = run("incomplete", {"book1": [line(i, label="book1") for i in range(319)] + [line(319, label="book1", edit=lambda x: x["fast"].update(compared_positions=999))]})
     c.check(code == 1 and j["groups"][0]["identical_but_incomplete"] == 1, "an identical line that did not compare every position disqualifies", j["groups"][0]["reasons"])
 
     # ---- ここからは「分からないものを合格にしない」ことの試験。
-    one = {"1": good["1"]}
-    code, j = run("one_good", one, "--require-labels", "1")
+    one = {"book1": good["book1"]}
+    code, j = run("one_good", one, "--require-labels", "book1")
     c.check(code == 0 and j["overall_eligible"] is True, "control: one label with 320 identical generations is eligible")
     # 読めない行（途中で切れた行・JSON でない行・項目の欠けた行）。
-    for name, junk in (("torn", '{"schema":1,"time_utc":"2026-01-10T00:00:00Z","label":"1","fa'), ("garbage", "not json at all"),
-                       ("no_status", json.dumps({"schema": 1, "time_utc": "2026-01-10T00:00:00Z", "label": "1", "fast_solver": "aaaa", "fast": {}, "snapshot": {}})),
-                       ("no_time", line(5, label="1", seq=9001, edit=lambda x: x.pop("time_utc"))),
-                       ("no_daemon", line(5, label="1", edit=lambda x: x.pop("daemon")))):
-        lines = good["1"][:100] + [junk] + good["1"][100:]
-        code, j = run("bad_line_" + name, {"1": lines}, "--require-labels", "1")
-        g = group(j, "1")
+    for name, junk in (("torn", '{"schema":1,"time_utc":"2026-01-10T00:00:00Z","label":"book1","fa'), ("garbage", "not json at all"),
+                       ("no_status", json.dumps({"schema": 1, "time_utc": "2026-01-10T00:00:00Z", "label": "book1", "fast_solver": "aaaa", "fast": {}, "snapshot": {}})),
+                       ("no_time", line(5, label="book1", seq=9001, edit=lambda x: x.pop("time_utc"))),
+                       ("no_daemon", line(5, label="book1", edit=lambda x: x.pop("daemon")))):
+        lines = good["book1"][:100] + [junk] + good["book1"][100:]
+        code, j = run("bad_line_" + name, {"book1": lines}, "--require-labels", "book1")
+        g = group(j, "book1")
         c.check(code == 1 and g["eligible"] is False and g["unparsable_lines"] == 1, f"an unreadable line ({name}) in the label's own file: not eligible", g["reasons"])
     # label をパスから決めるとき: 3つの book が1つのファイルに混ざっている。
     mixed = []
     for i in range(320):
-        for k, x in enumerate(("1", "2", "3")):
-            mixed.append(line(i, label="default", pid=7, seq=3 * i + k + 1, edit=lambda v, x=x, i=i: v["snapshot"].update(source=f"C:/book_{x}/backup/s{i}.ybb", graph_fingerprint=f"{x}-{i}")))
-    lfs = ("--label-from-source", r"book_(1|2|3)")
+        for k, x in enumerate(("book1", "book2", "book3")):
+            mixed.append(line(i, label="default", pid=7, seq=3 * i + k + 1, edit=lambda v, x=x, i=i: v["snapshot"].update(source=f"C:/books/{x}/backup/s{i}.ybb", graph_fingerprint=f"{x}-{i}")))
+    lfs = ("--label-from-source", r"books/(book[1-3])")
     code, j = run("lfs_good", {"default": mixed}, *req, *lfs)
-    c.check(code == 0 and j["overall_eligible"] is True and group(j, "3")["consecutive_identical_unique_graphs"] == 320, "labels from the snapshot path: three books in one file, all eligible")
+    c.check(code == 0 and j["overall_eligible"] is True and group(j, "book3")["consecutive_identical_unique_graphs"] == 320, "labels from the snapshot path: three books in one file, all eligible")
     code, j = run("lfs_torn", {"default": mixed[:500] + ['{"schema":1,"time_utc":"2026-01-10T'] + mixed[500:]}, *req, *lfs)
-    c.check(code == 1 and j["overall_eligible"] is False and all(group(j, x)["unparsable_lines"] == 1 and not group(j, x)["eligible"] for x in ("1", "2", "3")),
-            "labels from the snapshot path: an unreadable line counts against every label in that file (it cannot be attributed)", [group(j, x)["reasons"] for x in ("1", "2", "3")])
+    c.check(code == 1 and j["overall_eligible"] is False and all(group(j, x)["unparsable_lines"] == 1 and not group(j, x)["eligible"] for x in ("book1", "book2", "book3")),
+            "labels from the snapshot path: an unreadable line counts against every label in that file (it cannot be attributed)", [group(j, x)["reasons"] for x in ("book1", "book2", "book3")])
     code, j = run("lfs_only_garbage_file", {"default": mixed, "other": ["garbage", "more garbage"]}, *req, *lfs)
     c.check(code == 1 and j["overall_eligible"] is False and j["unattributed_unparsable_lines"] == 2 and j["blockers"],
             "labels from the snapshot path: a file with only unreadable lines blocks the overall verdict", j["blockers"])
@@ -1172,29 +1191,29 @@ def t_report(c):
     code, j = run("lfs_unmatched_mismatch", {"default": stray}, *req, *lfs)
     c.check(code == 1 and j["overall_eligible"] is False and any("当たらない" in b for b in j["blockers"]),
             "labels from the snapshot path: a mismatch on a path the pattern does not match is not hidden", j["blockers"])
-    code, j = run("lfs_ambiguous", {"default": mixed + [line(400, label="default", pid=7, seq=961, source="C:/book_1/copy_of_book_2/s.ybb")]}, *req, *lfs)
+    code, j = run("lfs_ambiguous", {"default": mixed + [line(400, label="default", pid=7, seq=961, source="C:/books/book1/copy_of_books/book2/s.ybb")]}, *req, *lfs)
     c.check(code == 1 and any("複数" in b for b in j["blockers"]), "labels from the snapshot path: a path matching two different labels blocks the verdict", j["blockers"])
-    code, j = run("lfs_stray_label", {"default": mixed}, *req, "--label-from-source", r"(book)_\d")
+    code, j = run("lfs_stray_label", {"default": mixed}, *req, "--label-from-source", r"books/(book)\d")
     c.check(code == 1 and j["overall_eligible"] is False, "labels from the snapshot path: a pattern that yields labels outside --require-labels is not accepted", j["blockers"])
     # 既定の label の決め方で、行の label とファイル名が合わない。
-    code, j = run("label_differs", {"1": good["1"][:319] + [line(319, "mismatch", label="2")]}, "--require-labels", "1")
-    c.check(code == 1 and group(j, "1")["unparsable_lines"] == 1, "a line whose label differs from its file name is not silently dropped", group(j, "1")["reasons"])
+    code, j = run("label_differs", {"book1": good["book1"][:319] + [line(319, "mismatch", label="book2")]}, "--require-labels", "book1")
+    c.check(code == 1 and group(j, "book1")["unparsable_lines"] == 1, "a line whose label differs from its file name is not silently dropped", group(j, "book1")["reasons"])
     # メモリの上限を指定したとき。
-    code, j = run("mem_ok", one, "--require-labels", "1", "--max-fast-memory-gb", "2")
+    code, j = run("mem_ok", one, "--require-labels", "book1", "--max-fast-memory-gb", "2")
     c.check(code == 0, "memory limit given and every line measured below it: eligible")
-    code, j = run("mem_over", {"1": good["1"][:319] + [line(319, label="1", peak=3 << 30)]}, "--require-labels", "1", "--max-fast-memory-gb", "2")
-    c.check(code == 1 and "超える" in " ".join(group(j, "1")["reasons"]), "memory limit given and one line above it: not eligible", group(j, "1")["reasons"])
+    code, j = run("mem_over", {"book1": good["book1"][:319] + [line(319, label="book1", peak=3 << 30)]}, "--require-labels", "book1", "--max-fast-memory-gb", "2")
+    c.check(code == 1 and "超える" in " ".join(group(j, "book1")["reasons"]), "memory limit given and one line above it: not eligible", group(j, "book1")["reasons"])
     for name, edit in (("missing", lambda x: x["fast"]["worker"].pop("peak_memory")), ("zero", lambda x: x["fast"]["worker"].update(peak_memory=0)),
                        ("null", lambda x: x["fast"]["worker"].update(peak_memory=None)), ("no_worker", lambda x: x["fast"].pop("worker")),
                        ("text", lambda x: x["fast"]["worker"].update(peak_memory="1073741824"))):
-        code, j = run("mem_all_" + name, {"1": [line(i, label="1", edit=edit) for i in range(320)]}, "--require-labels", "1", "--max-fast-memory-gb", "2")
-        g = group(j, "1")
+        code, j = run("mem_all_" + name, {"book1": [line(i, label="book1", edit=edit) for i in range(320)]}, "--require-labels", "book1", "--max-fast-memory-gb", "2")
+        g = group(j, "book1")
         c.check(code == 1 and g["consecutive_identical_without_memory_measurement"] == 320, f"memory limit given but no measurement on any line ({name}): not eligible", g["reasons"])
-        code2, _ = run("mem_all_" + name + "_nolimit", {"1": [line(i, label="1", edit=edit) for i in range(320)]}, "--require-labels", "1")
+        code2, _ = run("mem_all_" + name + "_nolimit", {"book1": [line(i, label="book1", edit=edit) for i in range(320)]}, "--require-labels", "book1")
         c.check(code2 == 0, f"control: the same ledger without a memory limit is eligible ({name})")
-    code, j = run("mem_one_missing", {"1": good["1"][:200] + [line(200, label="1", edit=lambda x: x["fast"]["worker"].pop("peak_memory"))] + good["1"][201:]},
-                  "--require-labels", "1", "--max-fast-memory-gb", "2")
-    c.check(code == 1 and group(j, "1")["consecutive_identical_without_memory_measurement"] == 1, "memory limit given and one line without a measurement: not eligible")
+    code, j = run("mem_one_missing", {"book1": good["book1"][:200] + [line(200, label="book1", edit=lambda x: x["fast"]["worker"].pop("peak_memory"))] + good["book1"][201:]},
+                  "--require-labels", "book1", "--max-fast-memory-gb", "2")
+    c.check(code == 1 and group(j, "book1")["consecutive_identical_without_memory_measurement"] == 1, "memory limit given and one line without a measurement: not eligible")
     # 「一致」と書いてあるが、中身が一致の記録になっていない行。
     for name, edit in (("flag_false", lambda x: x["fast"].update(identical=False)), ("verified_false", lambda x: x["fast"].update(verified=False)),
                        ("mismatched_1", lambda x: x["fast"].update(mismatched_positions=1)), ("size_mismatch", lambda x: x["fast"].update(size_mismatch=True)),
@@ -1204,35 +1223,35 @@ def t_report(c):
                        ("ref_not_ok", lambda x: x["ref"].update(ok=False)), ("fingerprint_differs", lambda x: x["fast"].update(output_fingerprint="other")),
                        ("no_fingerprint", lambda x: (x["ref"].pop("output_fingerprint"), x["fast"].pop("output_fingerprint"))),
                        ("no_graph_fingerprint", lambda x: x["snapshot"].pop("graph_fingerprint")), ("by_field", lambda x: x["fast"].update(mismatch_by_field={"selected": 1}))):
-        code, j = run("inconsistent_" + name, {"1": good["1"][:10] + [line(10, label="1", edit=edit)] + good["1"][11:]}, "--require-labels", "1")
-        g = group(j, "1")
+        code, j = run("inconsistent_" + name, {"book1": good["book1"][:10] + [line(10, label="book1", edit=edit)] + good["book1"][11:]}, "--require-labels", "book1")
+        g = group(j, "book1")
         c.check(code == 1 and g["identical_but_incomplete"] == 1 and g["consecutive_identical"] == 309, f"an 'identical' line that is not a complete identical record ({name}): not eligible", g["reasons"])
-    code, j = run("unknown_status", {"1": good["1"][:10] + [line(10, "mystery", label="1")] + good["1"][11:]}, "--require-labels", "1")
-    c.check(code == 1 and group(j, "1").get("unknown_status") == 1, "an unknown status is not treated as success")
+    code, j = run("unknown_status", {"book1": good["book1"][:10] + [line(10, "mystery", label="book1")] + good["book1"][11:]}, "--require-labels", "book1")
+    c.check(code == 1 and group(j, "book1").get("unknown_status") == 1, "an unknown status is not treated as success")
     # 記録の抜け: 通し番号が飛んでいる（その世代の結果は分からない）。
-    code, j = run("seq_gap", {"1": good["1"][:300] + good["1"][301:] + [line(i, label="1") for i in range(320, 400)]}, "--require-labels", "1", "--now", "2026-02-05T00:00:00Z")
-    g = group(j, "1")
+    code, j = run("seq_gap", {"book1": good["book1"][:300] + good["book1"][301:] + [line(i, label="book1") for i in range(320, 400)]}, "--require-labels", "book1", "--now", "2026-02-05T00:00:00Z")
+    g = group(j, "book1")
     c.check(code == 1 and g["missing_sequence_numbers"] == 1 and g["consecutive_identical"] == 99, "a missing sequence number (a solve that left no record) resets the consecutive count", g["reasons"])
-    code, j = run("seq_gap_old", {"1": good["1"][:10] + good["1"][11:] + [line(i, label="1") for i in range(320, 400)]}, "--require-labels", "1", "--now", "2026-02-05T00:00:00Z")
-    c.check(code == 0 and group(j, "1")["consecutive_identical"] == 389, "control: a gap long ago leaves 389 consecutive generations after it, which is enough")
+    code, j = run("seq_gap_old", {"book1": good["book1"][:10] + good["book1"][11:] + [line(i, label="book1") for i in range(320, 400)]}, "--require-labels", "book1", "--now", "2026-02-05T00:00:00Z")
+    c.check(code == 0 and group(j, "book1")["consecutive_identical"] == 389, "control: a gap long ago leaves 389 consecutive generations after it, which is enough")
     # 累積欄のほうが異常を多く数えている（行が消えた・書けなかった）。
-    code, j = run("cumulative_more", {"1": good["1"][:319] + [line(319, label="1", edit=lambda x: x.update(cumulative={"mismatch": 1, "timeout": 0}))]}, "--require-labels", "1")
-    g = group(j, "1")
+    code, j = run("cumulative_more", {"book1": good["book1"][:319] + [line(319, label="book1", edit=lambda x: x.update(cumulative={"mismatch": 1, "timeout": 0}))]}, "--require-labels", "book1")
+    g = group(j, "book1")
     c.check(code == 1 and g["fast_faults_only_in_cumulative"] == {"mismatch": 1}, "a mismatch that only the cumulative counters remember still disqualifies", g["reasons"])
     # 古い記録・未来の記録。
-    code, j = run("stale", one, "--require-labels", "1", "--now", "2026-03-15T00:00:00Z")
-    c.check(code == 1 and "古い" in " ".join(group(j, "1")["reasons"]), "the last record is weeks old: not eligible", group(j, "1")["reasons"])
-    code, j = run("future", one, "--require-labels", "1", "--now", "2026-01-20T00:00:00Z")
-    c.check(code == 1 and "未来" in " ".join(group(j, "1")["reasons"]), "the last record is in the future: not eligible", group(j, "1")["reasons"])
+    code, j = run("stale", one, "--require-labels", "book1", "--now", "2026-03-15T00:00:00Z")
+    c.check(code == 1 and "古い" in " ".join(group(j, "book1")["reasons"]), "the last record is weeks old: not eligible", group(j, "book1")["reasons"])
+    code, j = run("future", one, "--require-labels", "book1", "--now", "2026-01-20T00:00:00Z")
+    c.check(code == 1 and "未来" in " ".join(group(j, "book1")["reasons"]), "the last record is in the future: not eligible", group(j, "book1")["reasons"])
     # 同じフォルダの写しを重ねて渡しても、実績は増えない。
     d = c.run / "report" / "dup"
     d.mkdir(parents=True)
-    half = good["1"][:160]
-    (d / "ledger-1.jsonl").write_text("\n".join(half) + "\n", encoding="utf-8")
-    (d / "ledger-1.20260101T000000Z.jsonl").write_text("\n".join(half) + "\n", encoding="utf-8")
-    r = subprocess.run([sys.executable, str(script), str(d), "--json", "--now", "2026-01-15T00:00:00Z", "--require-labels", "1"], capture_output=True, timeout=120)
+    half = good["book1"][:160]
+    (d / "ledger-book1.jsonl").write_text("\n".join(half) + "\n", encoding="utf-8")
+    (d / "ledger-book1.20260101T000000Z.jsonl").write_text("\n".join(half) + "\n", encoding="utf-8")
+    r = subprocess.run([sys.executable, str(script), str(d), "--json", "--now", "2026-01-15T00:00:00Z", "--require-labels", "book1"], capture_output=True, timeout=120)
     j = json.loads(r.stdout.decode())
-    c.check(r.returncode == 1 and group(j, "1")["generations"] == 160 and j["duplicate_lines_ignored"] == 160, "the same lines read twice are counted once", group(j, "1")["reasons"])
+    c.check(r.returncode == 1 and group(j, "book1")["generations"] == 160 and j["duplicate_lines_ignored"] == 160, "the same lines read twice are counted once", group(j, "book1")["reasons"])
     r = subprocess.run([sys.executable, str(script), str(c.run / "report" / "nothing-here"), "--json"], capture_output=True, timeout=120)
     c.check(r.returncode == 2, "no ledger files: exit code 2")
 

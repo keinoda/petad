@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""scripts/validate_on_shogi.py そのものの試験（Linux）。
+"""scripts/validate_full.py そのものの試験（Linux）。
 
 正しい候補を認定すること、そして「偽の合格」を出さないこと（応答の項目が無い・identical が false・出力が無い／違う・
 無応答・異常終了・oracle と不一致・検査の省略、のどれでも認定しないこと）を確かめる。
@@ -7,11 +7,14 @@
   python3 test/integration/test_validate.py --linux-work WORK --work DIR [--only name,name] [--jobs N]
 
   --linux-work  test/linux/build_linux.sh WORK release を済ませた作業フォルダ
+  --work        この試験の作業フォルダ。注意: 始めるときに丸ごと消す（rmtree）。消えて困るものの無い専用の場所を指定すること。
+git clone した作業コピーで動かすこと（検証スクリプトが git の commit と状態を確かめるので、.git の無いソースの写しでは始めない）。
 git に未コミットの変更がある間は、正しい候補でも「認定しない（終了コード 3）」になる（それが正しい動作）。
 """
 import argparse
 import json
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -20,7 +23,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
-VALIDATE = REPO / "scripts" / "validate_on_shogi.py"
+VALIDATE = REPO / "scripts" / "validate_full.py"
 
 # (名前, 包み方, 追加の引数, 期待する終了コード, 不合格になるはずの検査の名前の一部)
 WRAPPED = [
@@ -60,8 +63,20 @@ def main():
     ap.add_argument("--only", default="")
     ap.add_argument("--jobs", type=int, default=1, help="同時に走らせる場面の数（場面ごとに作業フォルダは別）")
     a = ap.parse_args()
+    if subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD"], capture_output=True).returncode != 0:
+        print(f"git の作業コピーではない（または git が無い）: {REPO}\n"
+              "この試験は git clone した作業コピーで動かすこと（検証スクリプトは git の commit と状態を確かめる。"
+              ".git の無いソースの写しでは、どの場面も始められない）。")
+        return 2
     lw = Path(a.linux_work).resolve()
+    for need in ("ybb_gen", "oracle", "petad_ref_release"):
+        if not (lw / "bin" / need).is_file():
+            print(f"{lw / 'bin' / need} が無い。先に test/linux/build_linux.sh {a.linux_work} release を済ませること。")
+            return 2
     work = Path(a.work).resolve()
+    if work == REPO or work in REPO.parents or work == lw:
+        print(f"--work {work} は丸ごと消すので、リポジトリや --linux-work そのもの・その親は指定できない。")
+        return 2
     shutil.rmtree(work, ignore_errors=True)
     (work / "backup").mkdir(parents=True)
     only = [x for x in a.only.split(",") if x]
@@ -162,11 +177,13 @@ sys.exit(r.returncode)
     failing_oracle = work / "failing_oracle.sh"
     make_executable(failing_oracle, "#!/bin/sh\ncat > /dev/null\nexit 1\n")
     run("oracle_fails", ["--oracle", str(failing_oracle)], 1, "oracle の出力を作った")
-    run("production_missing", ["--production", str(work / "no_such_petad")], 1, "本番 petad の exe がある")
+    # 場所の指定が誤っていたら始めない（何も認定しない）。
+    run("production_missing", ["--production", str(work / "no_such_petad")], 2)
+    run("oracle_missing", ["--oracle", str(work / "no_such_oracle")], 2)
 
     # 起動時の方式が checked でない候補（ビルド手順が DEFAULT_SOLVER を無視した）。
     ref_builder = work / "ref_builder.sh"
-    make_executable(ref_builder, f"#!/bin/sh\nDEFAULT_SOLVER=Ref exec {builder} \"$@\"\n")
+    make_executable(ref_builder, f"#!/bin/sh\nDEFAULT_SOLVER=Ref exec {shlex.quote(str(builder))} \"$@\"\n")
     run("built_as_ref", [], 1, "起動時の方式が checked", builder_path=ref_builder)
     # ビルドが失敗したら始めない（何も認定しない）。
     broken_builder = work / "broken_builder.sh"
@@ -178,8 +195,11 @@ sys.exit(r.returncode)
         wrapper_builder = work / f"builder_{mode}.sh"
         make_executable(wrapper_builder, f"""#!/bin/sh
 set -e
-{builder} "$1.real"
-printf '#!/bin/sh\\nexec {sys.executable} {HERE / 'fake_petad.py'} {mode} %s "$@"\\n' "$1.real" > "$1"
+{shlex.quote(str(builder))} "$1.real"
+cat > "$1" <<WRAPPER
+#!/bin/sh
+exec {shlex.quote(sys.executable)} {shlex.quote(str(HERE / 'fake_petad.py'))} {mode} "$1.real" "\\$@"
+WRAPPER
 chmod +x "$1"
 """)
         extra = ["--command-timeout", "20"] if mode == "hang" else []
@@ -188,8 +208,11 @@ chmod +x "$1"
     wrapper_builder = work / "builder_pass.sh"
     make_executable(wrapper_builder, f"""#!/bin/sh
 set -e
-{builder} "$1.real"
-printf '#!/bin/sh\\nexec {sys.executable} {HERE / 'fake_petad.py'} pass %s "$@"\\n' "$1.real" > "$1"
+{shlex.quote(str(builder))} "$1.real"
+cat > "$1" <<WRAPPER
+#!/bin/sh
+exec {shlex.quote(sys.executable)} {shlex.quote(str(HERE / 'fake_petad.py'))} pass "$1.real" "\\$@"
+WRAPPER
 chmod +x "$1"
 """)
     run("wrapper_control", [], good_code, builder_path=wrapper_builder)

@@ -29,7 +29,7 @@ LOCK=$(grep -o '"commit": "[0-9a-f]*"' "$HERE/upstream.lock" | head -1 | grep -o
 HEAD=$(git -C "$YANEURAOU" rev-parse HEAD)
 [ "$LOCK" = "$HEAD" ] || { echo "upstream HEAD $HEAD != upstream.lock $LOCK" >&2; exit 1; }
 [ -z "$(git -C "$YANEURAOU" status --porcelain)" ] || { echo "upstream working copy is modified" >&2; exit 1; }
-# リポジトリ内の写しは CRLF（Windows の作業コピーと同じバイト）。改行を除いて同じであること。
+# リポジトリ内の写しが upstream と同じであること（改行の違いは無視して比べる）。
 diff -q <(tr -d '\r' < "$HERE/solver/upstream/peta_shock_solver.h") <(tr -d '\r' < "$YANEURAOU/source/book/peta_shock_solver.h") >/dev/null \
   || { echo "solver header differs from upstream" >&2; exit 1; }
 if [ ! -d "$WORK/upstream/source" ]; then mkdir -p "$WORK/upstream"; cp -r "$YANEURAOU/source" "$WORK/upstream/source"; fi
@@ -49,8 +49,8 @@ build_petad() { # compiler "flags" objdir out default_solver [link extras...]
   petad_build_defines "$HERE" "$HERE/src/petad_fast_solver.h" "$cxx" "$flags"
   $cxx $flags "${PETAD_DEFINES[@]}" -DPETAD_DEFAULT_SOLVER="$solver" -I"$SRC" -I"$HERE/src" -c "$HERE/src/petad.cpp" -o "$out.o"
   local objs
-  objs=$(find "$objdir" -name '*.o' ! -path "$objdir/main.o" | sort)
-  $cxx -o "$out" "$out.o" $objs $flags "$@"
+  mapfile -t objs < <(find "$objdir" -name '*.o' ! -path "$objdir/main.o" | sort)
+  $cxx -o "$out" "$out.o" "${objs[@]}" $flags "$@"
   rm -f "$out.o"
   echo "built $out"
 }
@@ -62,8 +62,8 @@ for v in "${VARIANTS[@]}"; do
     [ -x "$WORK/bin/oracle" ] || upstream_make "$WORK/obj-release" "$WORK/bin/oracle" "" ""
     build_petad clang++ "$FLAGS" "$WORK/obj-release" "$WORK/bin/petad_release" Checked -fuse-ld=lld -lpthread
     build_petad clang++ "$FLAGS" "$WORK/obj-release" "$WORK/bin/petad_ref_release" Ref -fuse-ld=lld -lpthread
-    OBJS=$(find "$WORK/obj-release" -name '*.o' ! -path "$WORK/obj-release/main.o" | sort)
-    clang++ $FLAGS -I"$SRC" "$HERE/test/tools/ybb_gen.cpp" $OBJS -o "$WORK/bin/ybb_gen" -fuse-ld=lld -lpthread
+    mapfile -t OBJS < <(find "$WORK/obj-release" -name '*.o' ! -path "$WORK/obj-release/main.o" | sort)
+    clang++ $FLAGS -I"$SRC" "$HERE/test/tools/ybb_gen.cpp" "${OBJS[@]}" -o "$WORK/bin/ybb_gen" -fuse-ld=lld -lpthread
     for t in fast_check_test solver_diff graph_replay scale_check; do
       g++ -std=c++17 -O2 -Wall -Wextra -I"$HERE/solver/upstream" -I"$HERE/src" "$HERE/test/$t/$t.cpp" -o "$WORK/bin/$t" -lpthread
     done

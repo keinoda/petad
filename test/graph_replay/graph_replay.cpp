@@ -1,5 +1,5 @@
 // checked 方式が食い違いのときに書き出したグラフ（graph-<指紋>.bin）を、reference と高速版で解き直して比べる。
-// やねうら王なしでビルドできる（X3 の MSVC でも可: test\build_msvc.cmd graph_replay graph_replay）。
+// やねうら王なしでビルドできる（開発機の MSVC でも可: test\build_msvc.cmd graph_replay graph_replay）。
 //
 //   graph_replay GRAPH.bin
 //

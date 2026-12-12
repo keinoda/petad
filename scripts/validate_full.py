@@ -1,8 +1,18 @@
-"""SHOGI で、本番用の候補 exe（起動時 checked の petad）そのものを全量で検証し、合格したときだけ「認定」する。
+"""本番機で、本番用の候補 exe（起動時 checked の petad）そのものを全量で検証し、合格したときだけ「認定」する。
 本番の GUI・常駐 petad・runtime/petad・配備先には触らない。採掘を止めているとき（メモリに余裕があるとき）に使う。
 
-  python scripts\\validate_on_shogi.py [--snapshot PATH] [--previous PATH] [--work DIR] [--fast-header HEADER]
-  （SHOGI では scripts\\validate_on_shogi.cmd をダブルクリックしてもよい）
+  python scripts\\validate_full.py [--snapshot PATH] [--previous PATH] [--work DIR] [--fast-header HEADER]
+  （Windows では scripts\\validate_full.cmd をダブルクリックしてもよい）
+
+場所の既定（引数が優先。無ければ環境変数、それも無ければ右の既定）:
+  --work        PETAD_VALIDATE_WORK / <リポジトリ>/build/validate（.gitignore 済み）。その下に <日時>/ を作る。
+                snapshot の10倍ほどの空きが要る。足りなければ別のドライブを指定する。
+  --bash        MSYS2_BASH / C:\\msys64\\usr\\bin\\bash.exe（MSYS2 の bash。--builder を使うときは不要）
+  --backup --oracle --production
+                環境変数 YOSC（build_dev.sh と同じ。upstream/YaneuraOu と runtime を持つフォルダー）の下の
+                runtime/gui/book/backup（book_miner-<14桁>_<番号>.ybb）・runtime/material128/YO-MATERIAL.exe・
+                runtime/petad/petad.exe。この配置でない環境では、引数で個別に指定する
+                （--snapshot と --previous を両方指定すれば --backup は見ない）。
 
 考え方:
   - 検証するのは、最初にビルドした候補 exe（petad_checked.exe）1個だけ。すべての実行にその exe を使い、
@@ -105,8 +115,19 @@ def stop(msg):
 def recent_snapshots(backup):
     files = sorted((p for p in backup.glob("book_miner-*.ybb") if re.fullmatch(r"book_miner-\d{14}_\d+\.ybb", p.name)), key=lambda p: p.name)
     if len(files) < 2:
-        stop(f"完成 snapshot が2つ以上見つからない: {backup}")
+        stop(f"完成 snapshot（book_miner-<14桁>_<番号>.ybb）が2つ以上見つからない: {backup}\n"
+             "--backup DIR で場所を指定するか、--snapshot PATH と --previous PATH を両方指定すること。")
     return files[-1], files[-2]
+
+
+def env_path(name):
+    """環境変数のパス。MSYS2 の形（/c/...）で渡されても Windows の python で読めるようにする。無ければ None。"""
+    v = os.environ.get(name, "").strip()
+    if not v:
+        return None
+    if WINDOWS and re.match(r"/[A-Za-z](/|$)", v):
+        v = v[1].upper() + ":" + (v[2:] or "/")
+    return Path(v)
 
 
 def msys(path):
@@ -391,13 +412,14 @@ def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")  # cp932 の画面で表せない字で落ちないように
     # 本番機の作業フォルダー（upstream/YaneuraOu と runtime を持つ）。場所の既定はここから決める。
-    yosc_env = os.environ.get("YOSC")
-    yosc = Path(yosc_env or "YOSC-is-not-set")
+    yosc_env = env_path("YOSC")
+    yosc = yosc_env or Path("YOSC-is-not-set")
     ap = argparse.ArgumentParser(description="本番用の候補 exe（起動時 checked の petad）を全量で検証する。配備はしない。")
     ap.add_argument("--snapshot", type=Path, help="検証する snapshot（既定は backup の直近）")
     ap.add_argument("--previous", type=Path, help="apply の経路で先に load する snapshot（既定は backup の1つ前）")
     ap.add_argument("--fast-header", type=Path, help="高速版 solver のヘッダー（既定は src/petad_fast_solver.h）")
-    ap.add_argument("--work", type=Path, default=Path(r"C:\petad_work"))
+    ap.add_argument("--work", type=Path, default=env_path("PETAD_VALIDATE_WORK") or REPO / "build" / "validate",
+                    help="作業フォルダ（この下に <日時>/ を作る）。既定は環境変数 PETAD_VALIDATE_WORK、無ければ <リポジトリ>/build/validate")
     ap.add_argument("--threads", type=int, default=3)
     ap.add_argument("--oracle-threads", type=int, default=2)
     ap.add_argument("--min-free-gb", type=float, default=12.0)
@@ -410,11 +432,12 @@ def main():
     ap.add_argument("--skip-production", action="store_true", help="本番 petad の確認を省略する（認定しない）")
     ap.add_argument("--skip-faults", action="store_true", help="故障の試験を省略する（認定しない）")
     ap.add_argument("--allow-dirty", action="store_true", help="git に未コミットの変更があっても実行する（認定しない）")
-    # 以下は場所の指定（SHOGI では既定のまま。別の環境で手順を試すときに使う）。
-    ap.add_argument("--backup", type=Path, default=yosc / "runtime" / "gui" / "book" / "backup")
-    ap.add_argument("--oracle", type=Path, default=yosc / "runtime" / "material128" / "YO-MATERIAL.exe")
-    ap.add_argument("--production", type=Path, default=yosc / "runtime" / "petad" / "petad.exe")
-    ap.add_argument("--bash", type=Path, default=Path(r"C:\msys64\usr\bin\bash.exe"))
+    # 以下は場所の指定（既定は環境変数 YOSC の下の本番の配置。別の配置の環境では引数で指定する）。
+    ap.add_argument("--backup", type=Path, default=yosc / "runtime" / "gui" / "book" / "backup", help="完成 snapshot（book_miner-*.ybb）のフォルダ")
+    ap.add_argument("--oracle", type=Path, default=yosc / "runtime" / "material128" / "YO-MATERIAL.exe", help="基準エンジン（やねうら王 MATERIAL 版。makebook peta_shock を使う）")
+    ap.add_argument("--production", type=Path, default=yosc / "runtime" / "petad" / "petad.exe", help="いま本番で動いている petad（写しを動かして oracle と比べる）")
+    ap.add_argument("--bash", type=Path, default=env_path("MSYS2_BASH") or Path(r"C:\msys64\usr\bin\bash.exe"),
+                    help="build_dev.sh を動かす MSYS2 の bash（既定は環境変数 MSYS2_BASH、無ければ C:\\msys64\\usr\\bin\\bash.exe）")
     ap.add_argument("--builder", type=Path, help="build_dev.sh の代わりに使うビルド手順（BUILDER OUT [FAST_HEADER]。環境変数 DEFAULT_SOLVER=Checked）")
     args = ap.parse_args()
 
@@ -432,16 +455,31 @@ def main():
         latest, prev = recent_snapshots(args.backup)
         snapshot = args.snapshot or latest
         previous = args.previous or prev
-    for p in (snapshot, previous):
+    for p, option in ((snapshot, "--snapshot"), (previous, "--previous")):
         if not p.is_file():
-            stop(f"snapshot が無い: {p}")
+            stop(f"snapshot が無い: {p}（{option} PATH で指定する）")
+    # 場所の既定が合わない環境で、長い検証の途中まで進んでから失敗しないように、先に確かめる。
+    if not args.skip_oracle and not args.oracle.is_file():
+        stop(f"oracle（基準エンジン）が無い: {args.oracle}\n--oracle PATH で指定すること。試すだけなら --skip-oracle（認定はしない）。")
+    if not args.skip_production and not args.production.is_file():
+        stop(f"本番の petad が無い: {args.production}\n--production PATH で指定すること。比べる本番が無い環境では --skip-production（認定はしない）。")
+    if args.builder:
+        if not args.builder.is_file():
+            stop(f"--builder が無い: {args.builder}")
+    elif not yosc_env:
+        stop("環境変数 YOSC が設定されていない（build_dev.sh が使う）。YOSC を設定するか、--builder で別のビルド手順を指定すること。")
+    elif not args.bash.is_file():
+        # PATH の bash は探さない（Windows では WSL の bash を拾うことがある）。
+        stop(f"MSYS2 の bash が無い: {args.bash}\n--bash PATH か環境変数 MSYS2_BASH で MSYS2 の usr\\bin\\bash.exe を指定すること"
+             "（build_dev.sh を使わないなら --builder）。")
     head, state = git_state()
     if state != "clean" and not args.allow_dirty:
-        stop(f"git の状態が {state}（未コミットの変更がある、または git で確かめられない）。コミットしてから実行すること。試すだけなら --allow-dirty（認定はしない）。")
+        stop(f"git の状態が {state}（dirty = 未コミットの変更がある / unknown = git で確かめられない: git clone した作業コピーでない、git が PATH に無い）。\n"
+             "コミット済みの git の作業コピーで実行すること。試すだけなら --allow-dirty（認定はしない）。")
     work = args.work / datetime.datetime.now().strftime("%Y%m%dT%H%M%S")
     work.mkdir(parents=True)
     if shutil.disk_usage(work).free < snapshot.stat().st_size * 10:
-        stop("空きディスクが足りない（snapshot の10倍を目安）。")
+        stop(f"空きディスクが足りない（snapshot の10倍を目安）: {work}\n--work DIR か環境変数 PETAD_VALIDATE_WORK で、空きのある場所を指定すること。")
     log(f"空きメモリ {free:.1f}GB / snapshot {snapshot.name} / 1つ前 {previous.name} / 作業 {work}")
 
     try:

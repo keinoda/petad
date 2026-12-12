@@ -1,4 +1,4 @@
-"""検証スクリプト（scripts/validate_on_shogi.py）の試験用。本物の petad を包み、応答や出力を1か所だけ変える。
+"""検証スクリプト（scripts/validate_full.py）の試験用。本物の petad を包み、応答や出力を1か所だけ変える。
 検証スクリプトが「偽の合格」を出さないことを確かめるために使う（本番では使わない）。
 
   fake_petad.py MODE REAL_EXE [petad の引数...]

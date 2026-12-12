@@ -1,7 +1,11 @@
 // 別プロセスでの高速版検査（src/fast_check.h）と、出力の突き合わせ（src/output_compare.h）の試験。
 // やねうら王なしでビルドできる。自分自身を `--fast-worker` で起動するので、単体の実行ファイルとして動かす。
 //
-//   fast_check_test [positions] [seed]
+//   fast_check_test [positions] [seed] [limit_mb] [trust|untrusted-fails]
+//     positions  合成する局面数（既定 20000）   seed  乱数の種（既定 7）
+//     limit_mb   子プロセスのメモリ上限 MB（既定 1024。0 なら上限なし = sanitizer 用）
+//     trust            Job の設定の読み戻しを省く（wine 用）
+//     untrusted-fails  読み戻しを省かないと、子を動かさずに setup_failed になることだけを確かめる（wine 用）
 //
 // 故障を1つずつ注入し、親が正しい状態を報告すること、reference の結果が1バイトも変わらないことを確かめる。
 #include "peta_shock_solver.h"
