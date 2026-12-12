@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 478 (shuhei-kc)
+//
+// xxh64 は xxHash (https://github.com/Cyan4973/xxHash、Copyright (c) 2012-2021 Yann Collet、BSD 2-Clause License) の
+// XXH64 のアルゴリズムを書き直したもの。ライセンスの全文は THIRD_PARTY_NOTICES.md。
+//
 // 大きな配列の同一性を確かめるための 64bit の指紋（XXH64）。暗号学的な強度はない。
 // 用途: snapshot・グラフ・solve 結果の識別、solve から write までの間に結果やグラフが変わっていないことの確認。
 // 標準ライブラリだけに依存する。

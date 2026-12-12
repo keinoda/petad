@@ -1256,10 +1256,126 @@ def t_report(c):
     c.check(r.returncode == 2, "no ledger files: exit code 2")
 
 
+def t_hardening(c):
+    """公開前の修正の回帰: 記録の準備の例外、設定値の検査（inf・nan・余分な文字・環境変数）、手数の申告が大きすぎる snapshot。"""
+    snaps = c.gen(f"mem-{c.positions}", positions=c.positions, generations=2, add=300, delete=300, modify=300, depth=1, cycles=10, seed=21)
+    good = snaps[0]
+
+    # ---- 記録の準備が例外を投げても、solve は成功のまま（常駐は落ちない）。記録できなかった世代の件数は、後で引き継いだ累積に足される。
+    led = c.run / "ledger" / "hardening-shared"
+    with c.session("hardening", ledger=led, env={"PETAD_ENABLE_TEST_HOOKS": "1"}) as d:
+        d.ok(f"load {good}")
+        for i in range(2):
+            fc = d.ok("solve")["fast_check"]
+        c.check(fc["ledger"]["ok"] is True and fc["cumulative"]["generations"] == 2, "ledger works before the fault", fc["ledger"])
+    with c.session("hardening", ledger=led, env={"PETAD_ENABLE_TEST_HOOKS": "1"}) as d:
+        d.ok(f"load {good}")
+        d.ok("test-ledger-fault on")
+        r = d.cmd("solve")
+        fc = r.get("fast_check") or {}
+        c.check(r.get("ok") is True and fc.get("status") == "identical" and fc.get("identical") is True and (fc.get("ledger") or {}).get("ok") is False
+                and "injected ledger failure" in (fc.get("ledger") or {}).get("error", ""),
+                "an exception while preparing the ledger leaves solve ok:true with ledger.ok:false", json.dumps(fc)[:400])
+        c.check(d.alive() and fc.get("cumulative", {}).get("generations") == 1 and fc.get("session", {}).get("generations") == 1,
+                "the daemon is alive and counted the unrecorded generation in memory", fc.get("cumulative"))
+        out = c.out("hardening")
+        d.ok(f"write {out}")
+        c.check(sha256(out) == c.oracle_sha(good), "the ref result is still written correctly after the ledger exception")
+        out.unlink()
+        d.ok("test-ledger-fault off")
+        fc = d.ok("solve")["fast_check"]
+        cum = fc["cumulative"]
+        c.check(fc["ledger"]["ok"] is True and cum["generations"] == 4 and cum["identical_generations"] == 4 and cum["consecutive_identical"] == 4 and fc["session"]["generations"] == 2,
+                "a late resume adds the generations counted before the ledger became available (2 on file + 1 unrecorded + 1)", cum)
+        c.check("added" in d.ok("config")["ledger"].get("note", ""), "config notes that unrecorded generations were added", d.ok("config")["ledger"])
+        lines = c.ledger_lines(d)
+        c.check(len(lines) == 3 and lines[-1]["cumulative"]["generations"] == 4, "the ledger line carries the merged cumulative counters", len(lines))
+
+    # ---- 設定の命令: 数でないもの・inf・nan・あふれ・余分な文字は拒否し、設定を変えない。応答は必ず JSON。
+    with c.session("hardening-cmd") as d:
+        before = d.ok("config")
+        bad = ["fast-timeout inf", "fast-timeout nan", "fast-timeout infinity", "fast-timeout 1e999", "fast-timeout 5x", "fast-timeout 0x10", "fast-timeout 1 2",
+               "fast-timeout -0", "fast-timeout +5", "fast-timeout 1e", "fast-timeout .", "fast-timeout 2000000000",
+               "solve-budget inf", "solve-budget -inf", "solve-budget nan", "solve-budget nan(1)", "solve-budget 1e999", "solve-budget 1e100", "solve-budget 10s", "solve-budget 10 20",
+               "fast-memory-limit inf", "fast-memory-limit nan", "fast-memory-limit 1e999", "fast-memory-limit 12abc", "fast-memory-limit 0.5", "fast-memory-limit 1e3",
+               "fast-memory-limit -1", "fast-memory-limit 99999999999999999999", "fast-memory-limit AUTO", "fast-memory-limit"]
+        for cmd in bad:
+            r = d.cmd(cmd)
+            c.check(r.get("ok") is False and isinstance(r.get("error"), str), f"setting {cmd!r} is rejected", r)
+        after = d.ok("config")
+        keys = ("fast_timeout_s", "fast_memory_limit", "solve_budget_s")
+        c.check(all(after.get(k) == before.get(k) for k in keys) and after.get("fast_memory_limit") == before.get("fast_memory_limit"),
+                "rejected settings change nothing", {k: after.get(k) for k in keys})
+        c.check(d.ok("fast-timeout 2.5").get("fast_timeout_s") == 2.5 and d.ok("fast-timeout 1e2").get("fast_timeout_s") == 100 and d.ok("fast-timeout 0").get("fast_timeout_s") == 0,
+                "fast-timeout accepts plain decimals and a small exponent")
+        c.check(d.ok("solve-budget 900 ").get("solve_budget_s") == 900 and d.ok("solve-budget default").get("solve_budget_s") == 1500, "solve-budget accepts a number with trailing blanks")
+        c.check(d.ok("fast-memory-limit 256").get("fast_memory_limit") == 256 << 20 and d.ok("config").get("fast_memory_limit") == 256 << 20
+                and d.ok("fast-memory-limit auto").get("fast_memory_limit") == "auto", "fast-memory-limit accepts whole megabytes and auto")
+        c.check(d.ok("config").get("warnings") == [] and "config_warnings" not in d.ready, "no configuration warnings without bad environment values", d.ready)
+
+    # ---- 環境変数: auto は自動。読めない値は既定値（メモリ上限は自動）のままにして警告を出す。「上限なし」にはならない。
+    with c.session("hardening-env-auto", env={"PETAD_FAST_MEM_LIMIT_MB": "auto"}) as d:
+        cfg = d.ok("config")
+        c.check(cfg.get("fast_memory_limit") == "auto" and cfg.get("warnings") == [] and "config_warnings" not in d.ready, "PETAD_FAST_MEM_LIMIT_MB=auto means the automatic limit", cfg.get("fast_memory_limit"))
+        if c.memory_limit:
+            d.ok(f"load {good}")
+            fc = d.ok("solve")["fast_check"]
+            c.check(fc["identical"] is True and fc["memory_limit"] > 0 and fc["worker"]["memory_limited"] is c.linux_native, "with auto the worker runs under a memory limit", fc.get("memory_limit"))
+    with c.session("hardening-env-num", env={"PETAD_FAST_MEM_LIMIT_MB": "300", "PETAD_FAST_TIMEOUT_S": "7.5", "PETAD_SOLVE_BUDGET_S": "1e3"}) as d:
+        cfg = d.ok("config")
+        c.check(cfg.get("fast_memory_limit") == 300 << 20 and cfg.get("fast_timeout_s") == 7.5 and cfg.get("solve_budget_s") == 1000 and cfg.get("warnings") == [],
+                "valid environment values are used", {k: cfg.get(k) for k in ("fast_memory_limit", "fast_timeout_s", "solve_budget_s", "warnings")})
+    for value in ("inf", "nan", "1e999", "12abc", "-5", "0.5", "0x100", " ", "none", "99999999999999999999"):
+        env = {"PETAD_FAST_MEM_LIMIT_MB": value, "PETAD_FAST_TIMEOUT_S": value, "PETAD_SOLVE_BUDGET_S": value if value != "0.5" else "abc",
+               "PETAD_FAST_BREAKER": value, "PETAD_MAX_GRAPH_DUMPS": value, "PETAD_AUDIT_EVERY": value}
+        with c.session("hardening-env-bad", env=env) as d:
+            cfg = d.ok("config")
+            warned = cfg.get("warnings") or []
+            c.check(cfg.get("fast_memory_limit") == "auto" and any("PETAD_FAST_MEM_LIMIT_MB" in w for w in warned),
+                    f"PETAD_FAST_MEM_LIMIT_MB={value!r} keeps the automatic limit (never 'no limit') and is reported", (cfg.get("fast_memory_limit"), warned))
+            c.check(cfg.get("solve_budget_s") == 1500 and cfg.get("breaker_threshold") == 2 and cfg.get("max_graph_dumps") == 2 and cfg.get("audit_every") == 0
+                    and (cfg.get("fast_timeout_s") == (0.5 if value == "0.5" else 0)),
+                    f"other settings given {value!r} keep their defaults", {k: cfg.get(k) for k in ("solve_budget_s", "breaker_threshold", "max_graph_dumps", "audit_every", "fast_timeout_s")})
+            c.check(d.ready.get("ok") is True and len(d.ready.get("config_warnings") or []) == len(warned) >= 5, "the ready line carries the same warnings", d.ready)
+            if c.memory_limit and value == "inf":
+                d.ok(f"load {good}")
+                fc = d.ok("solve")["fast_check"]
+                c.check(fc["identical"] is True and fc["memory_limit"] > 0, "after an invalid environment value the worker still runs under the automatic memory limit", fc.get("memory_limit"))
+
+    # ---- 手数の申告が大きすぎる snapshot: 小さなファイルで数 GB の確保を頼む形。確保の前に拒否する。
+    data = bytearray(good.read_bytes())
+    magic, n, flags = HEADER.unpack_from(data, 0)
+    ms = 6 if flags & 1 else 4
+    base = HEADER.size + n * INDEX.size
+    for i in range(n):
+        packed, off, ply, cnt = INDEX.unpack_from(data, HEADER.size + i * INDEX.size)
+        INDEX.pack_into(data, HEADER.size + i * INDEX.size, packed, 0, ply, 0xffff)   # どの局面も、同じ場所の 65535 手を指す
+    if len(data) < base + 0xffff * ms:
+        data += bytes(base + 0xffff * ms - len(data))
+    crafted = c.run / "out" / "huge-move-count.ybb"
+    crafted.write_bytes(data)
+    c.note("crafted_file_bytes", len(data))
+    c.note("crafted_declared_moves", n * 0xffff)
+    with c.session("hardening-moves") as d:
+        for op in ("load", "apply"):
+            if op == "apply":
+                d.ok(f"load {good}")
+            t = time.time()
+            r = d.cmd(f"{op} {crafted}", 300)
+            c.check(r.get("ok") is False and "the records declare more than" in r.get("error", ""), f"{op}: a snapshot declaring {n * 0xffff} moves in {len(data)} bytes is rejected", r)
+            c.check(time.time() - t < 60, f"{op}: the rejection is quick", f"{time.time() - t:.1f}s")
+            c.check(d.cmd("solve").get("ok") is False, f"{op}: solve is refused after the rejected snapshot")
+        if c.linux_native and not c.sanitizer:
+            peak = d.ok("stats").get("peak_working_set", 0)
+            c.check(0 < peak < 1 << 30, "no huge allocation was made for the declared move count", f"peak working set {peak >> 20} MB for {n * 0xffff * 4 >> 20} MB of declared moves")
+        d.ok(f"load {good}")
+        c.solve_write(d, good, "after the crafted snapshot")
+
+
 TESTS = [("report", t_report), ("modes", t_modes), ("chain", t_chain), ("stale", t_stale), ("ref_failure", t_ref_failure), ("faults", t_faults), ("budget", t_budget), ("breaker", t_breaker),
          ("ledger", t_ledger), ("ledger_off", t_ledger_off), ("corrupt", t_corrupt), ("disk_full", t_disk_full),
          ("kill_write", t_kill_write), ("kill_solve", t_kill_solve), ("two_daemons", t_two_daemons), ("commands", t_commands), ("protocol", t_protocol),
-         ("memory", t_memory)]
+         ("hardening", t_hardening), ("memory", t_memory)]
 
 
 def main():

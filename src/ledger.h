@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 478 (shuhei-kc)
+//
 // checked 方式の世代ごとの記録（1世代1行の JSON Lines）と、累積の件数。
 // 標準ライブラリと platform.h だけに依存する。
 //
@@ -6,6 +9,7 @@
 //   - 大きくなったら ledger-<label>.<時刻>.jsonl へ回し、古いものは決まった数だけ残す。
 //   - 累積の件数は、同じ高速版 solver（fast_solver の識別子が同じ）の最後の行から引き継ぐ。
 //     識別子が変われば 0 から数え直す（別の実装の実績を混ぜない）。
+//     引き継ぐ前（記録先を用意できなかった間）にこのプロセスで数えた分は、引き継いだ値に足す（捨てない）。
 // 記録に失敗しても solve は失敗させない（呼び出し側が応答に失敗を載せる）。
 #pragma once
 
@@ -88,6 +92,16 @@ struct Counters {
 			+ ",\"skipped\":" + std::to_string(skipped) + ",\"ref_failed\":" + std::to_string(ref_failed) + "}";
 	}
 
+	// この件数（前の記録から引き継いだもの）の後に、later（その後で数えたもの）を続ける。
+	void append(const Counters& later) {
+		// later が全部一致なら連続一致はつながる。一致以外が1つでもあれば、later の末尾の連続だけが残る。
+		consecutive_identical = later.identical_generations == later.generations ? consecutive_identical + later.consecutive_identical : later.consecutive_identical;
+		generations += later.generations; verified_generations += later.verified_generations; identical_generations += later.identical_generations;
+		verified_positions += later.verified_positions; verified_edges += later.verified_edges;
+		mismatch += later.mismatch; fast_error += later.fast_error; crash += later.crash; timeout += later.timeout;
+		out_of_memory += later.out_of_memory; setup_failed += later.setup_failed; skipped += later.skipped; ref_failed += later.ref_failed;
+	}
+
 	// json() の形を読み戻す。1項目でも欠けていれば false。
 	bool parse(const std::string& text, size_t start) {
 		Counters c;
@@ -116,7 +130,7 @@ inline std::string sanitize_label(const std::string& raw) {
 
 class Ledger {
 	std::string dir_, label_ = "default", fast_id_ = "unknown";
-	bool enabled_ = false, resumed_ = false, resume_tried_ = false;
+	bool enabled_ = false, resume_tried_ = false;
 	std::string resume_note_;
 
 	static std::string join(const std::string& dir, const std::string& name) {
@@ -124,6 +138,8 @@ class Ledger {
 	}
 
 	// 末尾の行から、同じ fast_solver の累積を引き継ぐ。
+	// 記録先を用意できないまま solve が先に進んでいた場合、cumulative にはこのプロセスで数えた分が既に入っている。
+	// それを上書きせず、引き継いだ値の後に続ける（記録できなかった世代の食い違いや異常を、累積から落とさない）。
 	void try_resume() {
 		if (resume_tried_) return;
 		resume_tried_ = true;
@@ -152,8 +168,11 @@ class Ledger {
 			const size_t at = line.find("\"cumulative\":{");
 			Counters c;
 			if (at != std::string::npos && c.parse(line, at)) {
-				cumulative = c; resumed_ = true;
-				resume_note_ = "resumed cumulative counters from the previous ledger line";
+				const bool pending = cumulative.generations != 0;
+				c.append(cumulative);
+				cumulative = c;
+				resume_note_ = pending ? "resumed cumulative counters from the previous ledger line and added the generations counted before the ledger became available"
+					: "resumed cumulative counters from the previous ledger line";
 				return;
 			}
 		}
@@ -189,13 +208,12 @@ public:
 	void configure(const std::string& dir, const std::string& label, const std::string& fast_id) {
 		dir_ = dir; label_ = sanitize_label(label); fast_id_ = fast_id;
 		enabled_ = !dir.empty() && dir != "off" && dir != "none";
-		resumed_ = false; resume_tried_ = false; resume_note_.clear();
+		resume_tried_ = false; resume_note_.clear();
 	}
 	bool enabled() const { return enabled_; }
 	const std::string& dir() const { return dir_; }
 	const std::string& label() const { return label_; }
 	const std::string& fast_id() const { return fast_id_; }
-	bool resumed() const { return resumed_; }
 	const std::string& resume_note() const { return resume_note_; }
 	std::string path() const { return join(dir_, "ledger-" + label_ + ".jsonl"); }
 	std::string file_in_dir(const std::string& name) const { return join(dir_, name); }

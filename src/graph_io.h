@@ -1,14 +1,20 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 478 (shuhei-kc)
+//
 // solve に渡すグラフと solve の結果の指紋、およびグラフの書き出し・読み込み（食い違いの再現用）。
-// solve_pipeline.h を先に include すること。標準ライブラリと platform.h だけに依存する。
+// 標準ライブラリと、solve_pipeline.h（GMove・GraphData・OutputArrays）・fingerprint.h・platform.h だけに依存する。
 #pragma once
 
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <vector>
 
+#include "solve_pipeline.h"
 #include "fingerprint.h"
 #include "platform.h"
 
@@ -75,7 +81,9 @@ inline void write_graph_dump(const std::string& path, const GraphData& d, uint64
 	const bool closed = std::fclose(f) == 0;
 	std::string error;
 	if (!ok || !closed || !os::rename_noreplace(tmp, path, error)) {
-		std::remove(tmp.c_str());
+		// 作りかけを消す。開いたときと同じ経路の名前で消す（Windows では std::remove(char*) だと、ANSI で表せない名前を消せない）。
+		std::error_code ec;
+		std::filesystem::remove(std::filesystem::path(tmp), ec);
 		throw std::runtime_error(out_of_time ? std::string("graph dump stopped: no time left in the solve budget")
 			: "graph dump failed: " + (error.empty() ? std::string("write error") : error));
 	}

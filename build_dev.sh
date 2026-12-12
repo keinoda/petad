@@ -3,7 +3,9 @@
 #   [DEFAULT_SOLVER=Ref|Fast|Checked] build_dev.sh OUT.exe [FAST_HEADER]
 # 高速版 solver は src/petad_fast_solver.h を組み込む。FAST_HEADER を渡すと、代わりにそのヘッダーを使う（候補の比較用）。
 # DEFAULT_SOLVER は起動時の solve の方式（GUI は指定しないので、本番はこれで解く）。既定は Ref。
-# 本番機の MSYS2 で動かす。やねうら王の作業コピーが upstream.lock の commit であることを確かめてからビルドする。
+# MSYS2（MinGW64）で動かす。やねうら王の作業コピーが upstream.lock の commit で、solver ヘッダーが upstream.lock の値と同じ
+# （改行の CR は除いて比べる）ことを確かめてからビルドする。$YOSC/upstream/YaneuraOu/obj-material128 に、oracle をビルドしたときの
+# オブジェクトが要る（無ければ作り方を表示して止まる）。
 #   YOSC=<upstream/YaneuraOu と runtime を持つフォルダー>（必須。Windows の書き方 C:\... でもよい）
 # 版の識別情報（git の commit、ソースの SHA-256、高速版の識別子）を exe に埋め込む（scripts/build_defines.sh）。
 # このファイルの改行は LF のままにすること（CRLF だと bash が動かない）。
@@ -23,11 +25,23 @@ case "$HEAD" in
          if [ -f "$GITDIR/$REF" ]; then HEAD=$(tr -d '\r' < "$GITDIR/$REF"); else HEAD=$(grep " $REF\$" "$GITDIR/packed-refs" | cut -d' ' -f1); fi ;;
 esac
 [ "$LOCK" = "$HEAD" ] || { echo "upstream HEAD $HEAD != upstream.lock $LOCK" >&2; exit 1; }
-expected=$(grep -o '"sha256": "[0-9a-f]\{64\}"' "$HERE/upstream.lock" | cut -d'"' -f4)
+# solver ヘッダーは、作業コピーのものもリポジトリ内の写しも、CR を除いたバイト列が upstream.lock の sha256（LF での値）と同じであること
+# （Windows の作業コピーは改行が CRLF のことがある。どちらの改行でも通す）。
+expected=$(grep -o '"sha256": "[0-9a-f]\{64\}"' "$HERE/upstream.lock" | head -1 | cut -d'"' -f4)
+[ -n "$expected" ] || { echo "upstream.lock has no solver_header sha256" >&2; exit 1; }
 for header in "$SRC/book/peta_shock_solver.h" "$HERE/solver/upstream/peta_shock_solver.h"; do
-  actual=$(sha256sum < "$header" | cut -c1-64)
-  [ "$actual" = "$expected" ] || { echo "$header differs from upstream.lock" >&2; exit 1; }
+  [ -f "$header" ] || { echo "$header not found" >&2; exit 1; }
+  actual=$(tr -d '\r' < "$header" | sha256sum | cut -c1-64)
+  [ "$actual" = "$expected" ] || { echo "$header differs from upstream.lock (compared without CR)" >&2; exit 1; }
 done
+# やねうら王のオブジェクト（oracle をビルドしたときのもの）が要る。無ければ、何をすればよいかを言って止まる。
+if [ ! -d "$OBJ" ] || [ -z "$(find "$OBJ" -name '*.o' ! -path "$OBJ/main.o" 2>/dev/null | head -1)" ]; then
+  echo "YaneuraOu objects not found in $OBJ" >&2
+  echo "build the oracle (YaneuraOu MATERIAL edition, 128bit hash key) there first, with the same conditions as FLAGS in this script, e.g. in $SRC:" >&2
+  echo "  make -j normal YANEURAOU_EDITION=YANEURAOU_ENGINE_MATERIAL MATERIAL_LEVEL=1 TARGET_CPU=AVX2 COMPILER=clang++ OBJDIR=../obj-material128 EXTRA_CPPFLAGS=-DHASH_KEY_BITS=128" >&2
+  echo "see the build section of README.md" >&2
+  exit 1
+fi
 FLAGS='-std=c++17 -fpermissive -DHASH_KEY_BITS=128 -O3 -ffast-math -DNDEBUG -Wno-unused-parameter -DUNICODE -DMATERIAL_LEVEL=1 -DTARGET_CPU="AVX2" -DUSE_AVX2 -DUSE_BMI2 -mbmi -mbmi2 -mavx2 -march=corei7-avx -DYANEURAOU_ENGINE_MATERIAL -flto'
 [ $# -ge 1 ] || { echo "usage: [DEFAULT_SOLVER=Ref|Fast|Checked] build_dev.sh OUT.exe [FAST_HEADER]" >&2; exit 1; }
 OUT=$1

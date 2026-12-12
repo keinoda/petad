@@ -9,6 +9,8 @@
   "solver_header": {
     "path": "solver/upstream/peta_shock_solver.h",
     "upstream_path": "source/book/peta_shock_solver.h",
-    "sha256": "23120b611b4b80e2742d64caed67333a595a794b9694af7cd8babe6f384edf64"
+    "sha256": "477e3ac4e25e43f173ec620b8a7d0f5bd3ba44c255d6b2cc1d9da4e574e42507",
+    "git_blob": "39012f7d5bc75963549875f884ac6099b78259af",
+    "note": "sha256 と git_blob は改行が LF のバイト列（やねうら王の git の blob と同じ）の値。照合は CR を除いてから比べる（作業コピーの改行が CRLF でも LF でも通る）。"
   }
 }

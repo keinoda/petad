@@ -1,3 +1,10 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 478 (shuhei-kc)
+//
+// ハフマン符号の表（CODE / BITS）と読む順序は、やねうら王 (https://github.com/yaneurao/YaneuraOu、GPL v3) の
+// source/extra/sfen_packer.cpp (commit 0f421391ae311df9df57dcfcb2b4a78a1972bdf8) の huffman_table と復号処理に合わせて写したもの
+// （2026-12-12）。検査の処理は独自に書いた。THIRD_PARTY_NOTICES.md を参照。
+//
 // PackedSfen（32バイト）が、やねうら王の復号処理へ渡してよい形をしているかを確かめる。
 //
 // upstream の復号（extra/sfen_packer.cpp）は入力を信用していて、壊れたバイト列を渡すと

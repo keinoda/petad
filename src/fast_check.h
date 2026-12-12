@@ -1,5 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 478 (shuhei-kc)
+//
 // checked 方式の後半: 高速版 solver を別プロセスで走らせ、reference の結果と突き合わせる。
-// solve_pipeline.h を先に include すること。やねうら王にも solver の実装にも依存しない（solver は worker_main に渡す）。
+// やねうら王にも solver の実装にも依存しない（solver は worker_main に渡す。グラフと結果の型は solve_pipeline.h）。
 //
 // なぜ別プロセスか:
 //   同じプロセスで高速版を走らせると、高速版の不正なメモリアクセス・無限ループ・メモリ不足が、
@@ -24,6 +27,7 @@
 #include <utility>
 #include <vector>
 
+#include "solve_pipeline.h"
 #include "fingerprint.h"
 #include "graph_io.h"
 #include "platform.h"
@@ -56,7 +60,7 @@ struct OutHeader {
 	uint64_t sizes[FIELD_COUNT];   // 高速版が返した各配列の要素数
 	uint64_t restricted_positions, finite_depth_nodes, core_states[2], propagation_edges, local_calls, local_edges;
 	double graph_s, solve_s, values_s, policy_s, ties_s;
-	struct Timing { char name[24]; double seconds; } timings[MAX_TIMINGS];
+	struct Timing { char name[24]; double seconds; } timings[MAX_TIMINGS]; // 子が書く。親はいまは読まない（形は変えない）
 	char error[512];
 	uint64_t done_marker;          // 最後に書く: DONE_MARKER ^ n
 };
@@ -93,7 +97,7 @@ enum class Status {
 	Crash,         // 子プロセスが異常終了した、または結果を書き終えずに終わった
 	Timeout,       // 時間切れで打ち切った
 	OutOfMemory,   // 高速版がメモリを確保できなかった
-	SetupFailed,   // 共有メモリの確保や子プロセスの起動ができず、検査を始められなかった
+	SetupFailed,   // 共有メモリの確保や子プロセスの起動ができない、または子のメモリ上限を掛けられない・掛かったことを確かめられないため、検査を始められなかった
 };
 
 inline const char* status_name(Status s) {
@@ -132,7 +136,6 @@ struct Result {
 	bool deadline_limited = false; // deadline のために timeout_s より短くしたか
 	bool has_fast_fingerprint = false;
 	uint64_t fast_fingerprint = 0;
-	std::vector<std::pair<std::string, double>> worker_timings;
 	// 一致と言えるのは、全部を比べ終えて食い違いがなかったときだけ。
 	bool identical() const { return status == Status::Identical; }
 	// 突き合わせを最後まで行えたか（一致か食い違いかが確定したか）。
@@ -266,8 +269,6 @@ inline Result run_isolated(const GraphData& graph, const OutputArrays& ref, cons
 				for (int f = 0; f < FIELD_COUNT; ++f) sizes_ok = sizes_ok && h.sizes[f] == n;
 				if (sizes_ok) { res.fast_fingerprint = output_fingerprint(fast, SerialRun()); res.has_fast_fingerprint = true; }
 				res.worker_graph_s = h.graph_s; res.worker_solve_s = h.solve_s;
-				const uint32_t count = h.timing_count > MAX_TIMINGS ? uint32_t(MAX_TIMINGS) : h.timing_count;
-				for (uint32_t i = 0; i < count; ++i) res.worker_timings.emplace_back(sanitize(h.timings[i].name, sizeof(h.timings[i].name)), h.timings[i].seconds);
 				res.compare_s = os::monotonic_seconds() - tc;
 			} else if (h.state == W_FAST_ERROR && child.exit_code == EXIT_FAST_ERROR) {
 				res.status = Status::FastError;
@@ -339,6 +340,8 @@ inline void fault_after(const std::string& fault, SolveOutput& o) {
 
 // `--fast-worker IN_NAME IN_BYTES OUT_NAME OUT_BYTES [FAULT]` で起動された子プロセスの本体。
 // args は `--fast-worker` より後ろ。solve(graph, out) は高速版 solver。返り値をそのままプロセスの終了コードにする。
+// FAULT（試験用の故障）は、ここでは無条件に受け取る。試験のときにしか渡さないのは親の役目で、petad 本体は
+// PETAD_ENABLE_TEST_HOOKS=1 で起動したときだけ Options::fault を設定する（src/petad.cpp の run_fast_check）。
 template<class SolveFn>
 int worker_main(const std::vector<std::string>& args, SolveFn solve) {
 	os::disable_crash_dialogs();

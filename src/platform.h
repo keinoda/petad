@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 478 (shuhei-kc)
+//
 // OS に依存する処理をまとめたもの。petad 本体（Windows・MSYS2 の clang）と、Linux での試験ビルドの両方で使う。
 // 標準ライブラリと OS の API だけに依存する（やねうら王には依存しない）。
 //
@@ -79,7 +82,7 @@ inline uint64_t process_id() {
 
 // ---------------------------------------------------------------- files
 
-// 2026-11-04 版と同じ経路で開く（Windows では path を wstring にして _wfopen）。
+// 初回コミットの petad.cpp（本番で動いていた 2026-11-04 版）と同じ経路で開く（Windows では path を wstring にして _wfopen）。
 inline FILE* open_file(const std::string& path, const char* mode) {
 #ifdef _WIN32
 	const std::wstring wmode(mode, mode + std::strlen(mode));
@@ -300,25 +303,6 @@ public:
 		munmap(view_, size_t(size_));
 #endif
 		view_ = nullptr;
-	}
-
-	// 外した写しを読み取り専用で写し直す。
-	bool remap_readonly(std::string& error) {
-		unmap();
-#ifdef _WIN32
-		if (!handle_) { error = "shared memory is closed"; return false; }
-		view_ = MapViewOfFile(handle_, FILE_MAP_READ, 0, 0, SIZE_T(size_));
-		if (!view_) { error = "MapViewOfFile failed (Windows error " + std::to_string(GetLastError()) + ")"; return false; }
-#else
-		if (name_.empty()) { error = "shared memory is closed"; return false; }
-		const int fd = shm_open(posix_name(name_).c_str(), O_RDONLY, 0);
-		if (fd < 0) { error = std::string("shm_open failed: ") + std::strerror(errno); return false; }
-		void* p = mmap(nullptr, size_t(size_), PROT_READ, MAP_SHARED, fd, 0);
-		::close(fd);
-		if (p == MAP_FAILED) { error = std::string("mmap failed: ") + std::strerror(errno); return false; }
-		view_ = p;
-#endif
-		return true;
 	}
 
 	void close() {
@@ -570,7 +554,17 @@ inline ChildOutcome run_self(const std::vector<std::string>& args, const ChildOp
 		sample_memory();
 		const pid_t r = wait4(pid, &status, WNOHANG, &usage);
 		if (r == pid) break;
-		if (r < 0 && errno != EINTR) { out.detail = std::string("wait failed: ") + std::strerror(errno); kill(pid, SIGKILL); return out; }
+		if (r < 0 && errno != EINTR) {
+			// 子の状態を取れない。子を残さない（強制終了して回収する）。子は既に動いているので、起動失敗ではなく異常終了として返す。
+			const int wait_errno = errno;
+			kill(pid, SIGKILL);
+			while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+			out.kind = ChildOutcome::CRASHED;
+			out.exit_code = -1;
+			out.detail = std::string("wait failed: ") + std::strerror(wait_errno) + "; the fast worker was killed";
+			out.seconds = monotonic_seconds() - t0;
+			return out;
+		}
 		if (monotonic_seconds() - t0 > timeout) {
 			kill(pid, SIGKILL);
 			while (wait4(pid, &status, 0, &usage) < 0 && errno == EINTR) {}

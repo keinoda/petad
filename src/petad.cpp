@@ -1,8 +1,16 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 478 (shuhei-kc)
+//
+// このファイルは、やねうら王 (https://github.com/yaneurao/YaneuraOu、GPL v3) の source/book/makebook2025.cpp
+// (commit 0f421391ae311df9df57dcfcb2b4a78a1972bdf8) の PetaShock の処理を移植・改変したものを含む。
+// 移植 2026-10-27、変更 2026-11-04・2026-12-08・2026-12-12・2026-12-13。表示の全体は THIRD_PARTY_NOTICES.md。
+//
 // petad: 常駐して完成snapshotの差分だけグラフを更新し、upstreamと同じペタショック定跡を書き出す。
-// 正しさの基準は upstream-lock.json のYaneuraOuによる `makebook peta_shock S.ybb out.ybb` の出力とのbyte一致。
-// convert・solve・出力の処理は upstream/YaneuraOu/source/book/makebook2025.cpp (0f421391) の
-// PetaShock::convergence_check / solve_repetition_game / make_output_moves / write_peta_shock_ybb_book を
-// 意味を変えずに移植している。solver本体はupstreamのpeta_shock_solver.hを改変せずに使う(既定の ref)。
+// 正しさの基準は upstream.lock のYaneuraOuによる `makebook peta_shock S.ybb out.ybb` の出力とのbyte一致。
+// convert・solve・出力の処理は、やねうら王の source/book/makebook2025.cpp (0f421391) の
+// PetaShock::read_book / convergence_check / solve_repetition_game / make_output_moves / write_peta_shock_ybb_book を
+// 意味を変えずに移植している(solve_repetition_game は src/solve_pipeline.h)。
+// solver本体はupstreamのpeta_shock_solver.hを改変せずに使う(既定の ref)。
 //
 // コマンド(stdinに1行1コマンド、結果は1行JSON):
 //   threads N | load PATH | apply PATH | solve | write PATH | verify-graph | check-retro | stats | quit
@@ -65,7 +73,6 @@ namespace sys = petad::os;
 using Index = Book::PetaRetrograde::Index;
 constexpr Index NONE = Book::PetaRetrograde::None;
 constexpr int BOOK_VALUE_MAX = 32000, BOOK_VALUE_MIN = -32000;
-constexpr u16 BOOK_DEPTH_MAX = 9999;
 static_assert(Book::PetaRetrograde::Mate == BOOK_VALUE_MAX);
 static_assert(HASH_KEY_BITS == 128, "petad must use the same 128bit keys as the oracle build");
 
@@ -173,6 +180,18 @@ struct YbbFile {
 		if (off > bytes.size() - base || u64(count(i)) * move_size > bytes.size() - base - off) throw std::runtime_error("ybb moves out of range");
 		return &bytes[base + off];
 	}
+	// 全局面の手数の合計。確保の前に呼ぶ。申告された手数の合計が、ファイルの手の領域に入る数を超えていたら拒否する
+	// (小さなファイルで、多くの局面に同じ場所の手を指させて、巨大な確保をさせる入力を通さない。
+	// upstream と petad が書く YBB は、手の領域を局面ごとに重ならないように並べる)。
+	u64 total_moves() const {
+		const u64 limit = (bytes.size() - base) / move_size;
+		u64 total = 0;
+		for (u64 i = 0; i < n; ++i) {
+			total += count(i);
+			if (total > limit) throw std::runtime_error("ybb moves out of range: the records declare more than " + std::to_string(limit) + " moves, which is all the file can hold");
+		}
+		return total;
+	}
 	bool strictly_sorted() const {
 		for (u64 i = 1; i < n; ++i) if (std::memcmp(entry(i - 1), entry(i), 32) >= 0) return false;
 		return true;
@@ -192,7 +211,7 @@ struct IdTable {
 	vector<u32> slot;
 	u64 mask = 0;
 	static u64 hash(const Key& k) { return u64(std::hash<Key>()(k)) * 0x9E3779B97F4A7C15ull; }
-	// 同じkeyが2回現れたら、その2つの番号を返す。upstreamは後勝ちだが、正規化済みsnapshotでは起こらないので拒否する。
+	// 同じkeyが2回現れたら例外を投げる(エラー文にその2つの局面番号を入れる)。upstreamは後勝ちだが、正規化済みsnapshotでは起こらないので拒否する。
 	void build(const vector<Key>& keys) {
 		u64 cap = 1; while (cap < keys.size() * 2 + 16) cap <<= 1;
 		slot.assign(cap, NONE); mask = cap - 1;
@@ -482,6 +501,7 @@ static string cmd_load(const string& path) {
 		s.file_fingerprint = petad::chunked_fingerprint(f.bytes.data(), f.bytes.size(), ParallelRun());
 		double t_read = seconds();
 		s.n = f.n;
+		f.total_moves(); // 確保の前に、手数の申告がファイルの大きさに収まることを確かめる
 		s.sorted = f.strictly_sorted();
 		s.packed.resize(s.n); s.ply.resize(s.n); s.color.resize(s.n); s.checked.resize(s.n); s.key.resize(s.n);
 		s.raw_off.assign(s.n + 1, 0);
@@ -528,6 +548,7 @@ static string cmd_apply(const string& path) {
 	YbbFile f(path);
 	if (!f.n) throw std::runtime_error("snapshot has no positions");
 	if (!f.strictly_sorted()) throw std::runtime_error("apply requires a strictly sorted snapshot; use load");
+	f.total_moves(); // 確保の前に、手数の申告がファイルの大きさに収まることを確かめる
 	const u64 file_bytes = f.bytes.size();
 	const u64 file_fingerprint = petad::chunked_fingerprint(f.bytes.data(), f.bytes.size(), ParallelRun());
 	double t_read = seconds();
@@ -660,7 +681,7 @@ static petad::GraphData graph_data(const State& s) {
 }
 
 // solve の方式。GUI は指定しないので、本番はビルド時の既定(PETAD_DEFAULT_SOLVER。無指定なら Ref)で解く。
-//   ref    : 2026-11-04 版と同じ手順(upstream の solver を改変せずに使う)
+//   ref    : 初回コミットの petad.cpp(本番で動いていた 2026-11-04 版)と同じ手順(upstream の solver を改変せずに使う)
 //   safe   : ref から、必ず通る certify を1回省いたもの(docs/analysis/fable-r2-synthesis.md §2.5 案1)
 //   fast   : 高速版 solver(src/petad_fast_solver.h)。検査なしで結果を使う。本番の既定にはしない。
 //   checked: ref で解いて、書き出しには ref の結果だけを使う。そのあと高速版を別プロセスで走らせて全要素を突き合わせ、
@@ -690,7 +711,7 @@ struct CheckedConfig {
 	double timeout_min_s = 180;     // 自動のときの下限
 	double timeout_factor = 3;      // 自動のとき: ref の solve 時間のこの倍
 	bool memory_limit_auto = true;  // 子のメモリ上限を自動で決める(共有するグラフの3倍 + 512MB)
-	u64 memory_limit_bytes = 0;     // PETAD_FAST_MEM_LIMIT_MB(0 なら上限なし)
+	u64 memory_limit_bytes = 0;     // memory_limit_auto でないときの上限。PETAD_FAST_MEM_LIMIT_MB / fast-memory-limit(0 なら上限なし。明示したときだけ)
 	// solve 1回(ref + 高速版の検査 + 記録)に使ってよい時間。GUI は1命令の応答を 1,800 秒までしか待たないので、それより短くしておく。
 	// ref が終わった時点の残り時間で高速版の制限時間を決め、足りなければ検査をしない(ref の結果はそのまま返す)。0 なら枠なし。
 	double solve_budget_s = 1500;   // PETAD_SOLVE_BUDGET_S / solve-budget
@@ -699,11 +720,12 @@ struct CheckedConfig {
 	u64 breaker_threshold = 2;      // 子の異常(異常終了・時間切れ・メモリ不足・起動失敗)がこの回数続いたら検査を休む(PETAD_FAST_BREAKER。0 なら休まない)
 	u64 retry_every = 12;           // 休んでいる間、この世代数ごとに1回だけ試す(PETAD_FAST_RETRY_EVERY。0 なら再起動まで試さない)
 	u64 max_mismatch_reports = 50;  // 食い違いの詳細ファイルの上限(PETAD_MAX_MISMATCH_REPORTS)
-	u64 max_graph_dumps = 2;        // 再現用のグラフ書き出しの上限(PETAD_MAX_GRAPH_DUMPS。1個が本番で約2GB)
+	u64 max_graph_dumps = 2;        // 再現用のグラフ書き出しの上限(PETAD_MAX_GRAPH_DUMPS。1個が本番規模で約1.7GB)
 	bool test_hooks = false;        // PETAD_ENABLE_TEST_HOOKS=1 のときだけ試験用の命令を受け付ける
 	string test_fault;              // test-fast-fault で指定した故障(test_hooks のときだけ使う)
 	bool test_trust_job = false;    // PETAD_TEST_TRUST_JOB=1(test_hooks のときだけ): Job の設定の読み戻しを省く。wine での試験専用
 	bool test_ref_fault = false;    // test-ref-fault on: solve 本体(ref)を失敗させる(test_hooks のときだけ使う)
+	bool test_ledger_fault = false; // test-ledger-fault on: 記録の準備で例外を投げさせる(test_hooks のときだけ使う)
 };
 struct CheckedRuntime {
 	u64 solve_seq = 0;              // このプロセスでの checked solve の通し番号
@@ -713,6 +735,7 @@ struct CheckedRuntime {
 	string started_utc;
 };
 static CheckedConfig g_cfg;
+static vector<string> g_config_warnings; // 起動時に読めなかった環境変数(既定値で動かす。config と ready の応答に載せる)
 static CheckedRuntime g_checked;
 static petad::ledger::Ledger g_ledger;
 
@@ -904,9 +927,16 @@ static string run_fast_check(const petad::GraphData& gd, u64 graph_fp, u64 inter
 	} catch (const std::exception& e) { status = "setup_failed"; detail = string("fast check failed to run: ") + e.what(); }
 	catch (...) { status = "setup_failed"; detail = "fast check failed to run: unknown exception"; }
 
-	// 記録。失敗しても solve は成功のまま(応答に載せる)。
+	// 記録。失敗しても solve は成功のまま(応答に載せる)。この関数は noexcept なので、ここから先も例外を外へ出さない
+	// (記録先のパスの変換や文字列の確保が例外を投げても、ref の結果と solve の成功は変えない)。
 	string prepare_error;
-	const bool ledger_ready = g_ledger.enabled() && g_ledger.prepare(prepare_error);
+	bool ledger_ready = false;
+	try {
+		if (g_cfg.test_hooks && g_cfg.test_ledger_fault) throw std::runtime_error("injected ledger failure (test hook)");
+		ledger_ready = g_ledger.enabled() && g_ledger.prepare(prepare_error);
+	}
+	catch (const std::exception& e) { ledger_ready = false; try { prepare_error = string("cannot prepare the ledger: ") + e.what(); } catch (...) {} }
+	catch (...) { ledger_ready = false; }
 	try {
 		if (ledger_ready && ran && res.status != fc::Status::Identical && res.status != fc::Status::SetupFailed) {
 			string note;
@@ -924,9 +954,10 @@ static string run_fast_check(const petad::GraphData& gd, u64 graph_fp, u64 inter
 	catch (...) { notes += (notes.empty() ? "" : "; ") + string("report failed"); }
 
 	const bool identical = ran && res.identical(), verified = ran && res.verified();
-	g_ledger.session.record(status, n, edges);
+	g_ledger.session.record(status, n, edges); // 文字列の比較と加算だけ(例外を投げない)
 	g_ledger.cumulative.record(status, n, edges);
 	const double total_s = seconds() - t0;
+	try {
 	const sys::MemoryInfo mem = sys::memory_info();
 	std::ostringstream mm; // 食い違いの件数(応答と記録で共通)
 	mm << "\"compared_positions\":" << res.diff.compared_positions << ",\"mismatched_positions\":" << res.diff.mismatched_positions
@@ -959,11 +990,13 @@ static string run_fast_check(const petad::GraphData& gd, u64 graph_fp, u64 inter
 			  << ",\"memory\":{\"private_bytes\":" << mem.private_bytes << ",\"peak_commit\":" << mem.peak_commit << ",\"peak_working_set\":" << mem.peak_working_set << "}"
 			  << ",\"cumulative\":" << g_ledger.cumulative.json() << "}";
 			ledger_ok = g_ledger.append(l.str(), ledger_error);
-		} else ledger_error = g_ledger.enabled() ? prepare_error : string("ledger is disabled");
+		} else ledger_error = g_ledger.enabled() ? (prepare_error.empty() ? string("cannot prepare the ledger") : prepare_error) : string("ledger is disabled");
 	} catch (const std::exception& e) { ledger_ok = false; ledger_error = e.what(); }
 	catch (...) { ledger_ok = false; ledger_error = "unknown exception"; }
 
-	try {
+	{
+		string ledger_path; // パスを文字列にできなければ空のまま(応答は返す)
+		try { if (g_ledger.enabled()) ledger_path = g_ledger.path(); } catch (...) {}
 		std::ostringstream j;
 		j << ",\"fast_check\":{\"identical\":" << (identical ? "true" : "false") << ",\"status\":\"" << status << "\",\"verified\":" << (verified ? "true" : "false")
 		  << ",\"total_s\":" << total_s << ",\"positions\":" << n << "," << mm.str();
@@ -973,13 +1006,19 @@ static string run_fast_check(const petad::GraphData& gd, u64 graph_fp, u64 inter
 		  << ",\"breaker_open\":" << (g_checked.breaker_open ? "true" : "false") << ",\"consecutive_failures\":" << g_checked.consecutive_failures
 		  << ",\"report\":" << (report.empty() ? string("null") : json_string(report)) << ",\"graph_dump\":" << (graph_dump.empty() ? string("null") : json_string(graph_dump))
 		  << ",\"notes\":" << json_string(notes.substr(0, 300))
-		  << ",\"ledger\":{\"ok\":" << (ledger_ok ? "true" : "false") << ",\"path\":" << json_string(g_ledger.enabled() ? g_ledger.path() : string())
+		  << ",\"ledger\":{\"ok\":" << (ledger_ok ? "true" : "false") << ",\"path\":" << json_string(ledger_path)
 		  << ",\"error\":" << json_string(ledger_ok ? string() : ledger_error) << "}"
 		  << ",\"cumulative\":" << g_ledger.cumulative.json() << ",\"session\":" << g_ledger.session.json() << "}";
 		return j.str();
-	} catch (...) {
-		return ",\"fast_check\":{\"identical\":false,\"status\":\"setup_failed\",\"verified\":false,\"diff\":\"cannot format the fast check result\"}";
 	}
+	} catch (...) {}
+	// 応答を組み立てられなかった(メモリ不足など)。判定だけの短い応答にする。記録は書けていないものとして返す。
+	try {
+		return string(",\"fast_check\":{\"identical\":") + (identical ? "true" : "false") + ",\"status\":\"" + status + "\",\"verified\":" + (verified ? "true" : "false")
+			+ ",\"positions\":" + std::to_string(n) + ",\"diff\":\"cannot format the fast check result\",\"ledger\":{\"ok\":false,\"path\":\"\",\"error\":\"cannot format the fast check result\"}}";
+	} catch (...) {}
+	try { return string(",\"fast_check\":{\"identical\":false,\"status\":\"setup_failed\",\"verified\":false,\"diff\":\"cannot format the fast check result\"}"); }
+	catch (...) { return string(); }
 }
 
 // ref が失敗した世代も記録に残す(高速版は走らせない)。失敗しても何もしない。
@@ -1180,14 +1219,24 @@ static string cmd_write(const string& path) {
 	return r.str();
 }
 
+// verify-graph / check-retro の間だけ hash 表を持つ。例外で抜けても(表を作る途中の失敗を含む)必ず手放す。
+struct TableScope {
+	State& s;
+	explicit TableScope(State& state) : s(state) { try { ensure_table(s); } catch (...) { drop_table(s); throw; } }
+	~TableScope() { drop_table(s); }
+	TableScope(const TableScope&) = delete;
+	TableScope& operator=(const TableScope&) = delete;
+};
+
 // 全局面をconvertし直し、現在のグラフと一致するか検査する(差分更新の独立検査)。
 static string cmd_verify_graph() {
 	if (!st.n) throw std::runtime_error("verify-graph requires a loaded state");
 	double t0 = seconds();
-	ensure_table(st);
 	GraphMismatch m;
-	try { m = compare_with_full_convert(st); } catch (...) { drop_table(st); throw; }
-	drop_table(st);
+	{
+		TableScope table(st);
+		m = compare_with_full_convert(st);
+	}
 	const u64 bad = m.positions, first_bad = m.first;
 	std::ostringstream r;
 	r << "{\"ok\":" << (bad ? "false" : "true") << ",\"cmd\":\"verify-graph\",\"mismatched_positions\":" << bad
@@ -1199,7 +1248,7 @@ static string cmd_verify_graph() {
 static string cmd_check_retro() {
 	if (!st.n) throw std::runtime_error("check-retro requires a loaded state");
 	double t0 = seconds();
-	ensure_table(st);
+	TableScope table(st); // 途中で例外が出ても表を残さない(常駐させると約268MB)
 	vector<u64> poff(st.n + 1, 0);
 	for (const auto& m : st.g) if (!m.leaf) ++poff[m.data + 1];
 	for (u64 i = 0; i < st.n; ++i) poff[i + 1] += poff[i];
@@ -1243,7 +1292,6 @@ static string cmd_check_retro() {
 	  << ",\"examples\":[";
 	for (size_t i = 0; i < examples.size(); ++i) r << (i ? "," : "") << "\"" << json_escape(examples[i]) << "\"";
 	r << "],\"total_s\":" << seconds() - t0 << "," << memory_json() << "}";
-	drop_table(st);
 	return r.str();
 }
 
@@ -1265,6 +1313,47 @@ static string cmd_version() {
 	return "{\"ok\":true,\"cmd\":\"version\",\"build\":" + build_json() + "}";
 }
 
+// 設定の数値を読む。受け付けるのは 10 進の数だけ: 数字、小数点1つまで、指数は e±2桁まで(例: 30、2.5、1e3)。
+// 符号・inf・nan・16進・前後の余分な文字は受け付けない。integer なら数字だけ(小数・指数も不可)。
+// 値が [0, max] に入っていなければ false。
+// 字面で先に絞るので、strtod が inf / nan を返すことはない(-ffast-math でビルドするので isfinite / isnan による判定には頼れない。
+// inf をそのまま通すと、応答の JSON が壊れ、整数への変換が未定義になる)。
+static bool parse_setting(const string& text, bool integer, double max, double& out) {
+	size_t b = 0, e = text.size();
+	while (b < e && (text[b] == ' ' || text[b] == '\t')) ++b;
+	while (e > b && (text[e - 1] == ' ' || text[e - 1] == '\t')) --e;
+	const string t = text.substr(b, e - b);
+	if (t.empty() || t.size() > 32) return false;
+	size_t i = 0, digits = 0;
+	while (i < t.size() && t[i] >= '0' && t[i] <= '9') { ++i; ++digits; }
+	if (!integer && i < t.size() && t[i] == '.') {
+		++i;
+		while (i < t.size() && t[i] >= '0' && t[i] <= '9') { ++i; ++digits; }
+	}
+	if (!digits) return false;
+	if (!integer && i < t.size() && (t[i] == 'e' || t[i] == 'E')) {
+		++i;
+		if (i < t.size() && (t[i] == '+' || t[i] == '-')) ++i;
+		size_t exp_digits = 0;
+		while (i < t.size() && t[i] >= '0' && t[i] <= '9') { ++i; ++exp_digits; }
+		if (exp_digits < 1 || exp_digits > 2) return false;
+	}
+	if (i != t.size()) return false;
+	const double x = std::strtod(t.c_str(), nullptr);
+	if (!(x >= 0) || !(x <= max)) return false;
+	out = x;
+	return true;
+}
+constexpr double MAX_SETTING_SECONDS = 1e9;                     // 時間の設定の上限(約 31 年。これより大きい指定は誤りとみなす)
+constexpr double MAX_SETTING_MEMORY_MB = 16.0 * 1024 * 1024;    // メモリ上限の指定の上限(16TiB)
+constexpr double MAX_SETTING_COUNT = 1e9;                       // 回数・個数の設定の上限
+
+static string config_warnings_json() {
+	string r = "[";
+	for (size_t i = 0; i < g_config_warnings.size(); ++i) r += (i ? "," : "") + json_string(g_config_warnings[i]);
+	return r + "]";
+}
+
 static string cmd_config() {
 	std::ostringstream r;
 	r << "{\"ok\":true,\"cmd\":\"config\",\"solver\":\"" << mode_name(g_solve_mode) << "\",\"threads\":" << g_threads
@@ -1276,34 +1365,54 @@ static string cmd_config() {
 	  << ",\"test_hooks\":" << (g_cfg.test_hooks ? "true" : "false") << ",\"test_trust_job\":" << (g_cfg.test_trust_job ? "true" : "false")
 	  << ",\"ledger\":{\"enabled\":" << (g_ledger.enabled() ? "true" : "false") << ",\"path\":" << json_string(g_ledger.enabled() ? g_ledger.path() : string())
 	  << ",\"label\":" << json_string(g_ledger.label()) << ",\"fast_solver\":" << json_string(g_ledger.fast_id()) << ",\"note\":" << json_string(g_ledger.resume_note()) << "}"
-	  << ",\"build\":" << build_json() << "}";
+	  << ",\"warnings\":" << config_warnings_json() << ",\"build\":" << build_json() << "}";
 	return r.str();
 }
 
 // 環境変数から設定を読む。GUI は何も渡さないので、既定のままでも動く。
+// 読めない値(数でない・範囲外・余分な文字つき)は使わず、その項目は既定値のままにして、g_config_warnings に残す
+// (config と ready の応答に載る)。起動を止めないのは、これらの設定がどれも検査(高速版の照合・apply の監査)と記録だけに関わり、書き出す結果
+// (ref)を変えないため。GUI が無人で起動する常駐を設定の書き間違いで止めるより、検証済みの既定値で動かすほうが安全。
+// 既定値はどれも安全側(メモリ上限は自動、時間枠は 1,500 秒)で、「読めない値」が「上限なし」「枠なし」になることはない。
 static void configure_from_environment() {
-	auto number = [](const char* name, double fallback) {
-		const string v = sys::getenv_str(name);
-		if (v.empty()) return fallback;
-		char* end = nullptr;
-		const double x = std::strtod(v.c_str(), &end);
-		return (end == v.c_str() || x < 0) ? fallback : x;
+	auto warn = [](const char* name, const string& value, const char* fallback) {
+		string shown;
+		for (const char ch : value.substr(0, 40)) shown += (ch >= 0x20 && ch < 0x7f) ? ch : '?';
+		g_config_warnings.push_back(string(name) + "=\"" + shown + "\" is not a valid value; using " + fallback);
 	};
-	g_cfg.timeout_fixed_s = number("PETAD_FAST_TIMEOUT_S", 0);
-	const string mem = sys::getenv_str("PETAD_FAST_MEM_LIMIT_MB");
-	if (!mem.empty()) { g_cfg.memory_limit_auto = false; g_cfg.memory_limit_bytes = u64(number("PETAD_FAST_MEM_LIMIT_MB", 0)) << 20; }
-	g_cfg.solve_budget_s = number("PETAD_SOLVE_BUDGET_S", g_cfg.solve_budget_s);
-	g_cfg.breaker_threshold = u64(number("PETAD_FAST_BREAKER", double(g_cfg.breaker_threshold)));
-	g_cfg.retry_every = u64(number("PETAD_FAST_RETRY_EVERY", double(g_cfg.retry_every)));
-	g_cfg.max_mismatch_reports = u64(number("PETAD_MAX_MISMATCH_REPORTS", double(g_cfg.max_mismatch_reports)));
-	g_cfg.max_graph_dumps = u64(number("PETAD_MAX_GRAPH_DUMPS", double(g_cfg.max_graph_dumps)));
-	g_audit_every = u64(number("PETAD_AUDIT_EVERY", 0));
+	auto seconds_setting = [&](const char* name, double& target, const char* fallback) {
+		const string v = sys::getenv_str(name);
+		double x = 0;
+		if (v.empty()) return;
+		if (parse_setting(v, false, MAX_SETTING_SECONDS, x)) target = x; else warn(name, v, fallback);
+	};
+	auto count_setting = [&](const char* name, u64& target) {
+		const string v = sys::getenv_str(name);
+		double x = 0;
+		if (v.empty()) return;
+		if (parse_setting(v, true, MAX_SETTING_COUNT, x)) target = u64(x); else warn(name, v, "the default");
+	};
+	seconds_setting("PETAD_FAST_TIMEOUT_S", g_cfg.timeout_fixed_s, "the default (automatic)");
+	{
+		// 空・auto = 自動(共有するグラフの3倍 + 512MB)。整数の MB = その値(0 は「上限なし」の明示)。読めない値は自動のまま。
+		const string mem = sys::getenv_str("PETAD_FAST_MEM_LIMIT_MB");
+		double mb = 0;
+		if (mem.empty() || mem == "auto") {}
+		else if (parse_setting(mem, true, MAX_SETTING_MEMORY_MB, mb)) { g_cfg.memory_limit_auto = false; g_cfg.memory_limit_bytes = u64(mb) << 20; }
+		else warn("PETAD_FAST_MEM_LIMIT_MB", mem, "the default (auto)");
+	}
+	seconds_setting("PETAD_SOLVE_BUDGET_S", g_cfg.solve_budget_s, "the default (1500)");
+	count_setting("PETAD_FAST_BREAKER", g_cfg.breaker_threshold);
+	count_setting("PETAD_FAST_RETRY_EVERY", g_cfg.retry_every);
+	count_setting("PETAD_MAX_MISMATCH_REPORTS", g_cfg.max_mismatch_reports);
+	count_setting("PETAD_MAX_GRAPH_DUMPS", g_cfg.max_graph_dumps);
+	count_setting("PETAD_AUDIT_EVERY", g_audit_every);
 	g_cfg.test_hooks = sys::getenv_str("PETAD_ENABLE_TEST_HOOKS") == "1";
 	g_cfg.test_trust_job = g_cfg.test_hooks && sys::getenv_str("PETAD_TEST_TRUST_JOB") == "1";
 	if (g_cfg.test_hooks) {
 		// 試験を短い時間で回すためだけの設定(本番では変えられない)。
-		g_cfg.budget_reserve_s = number("PETAD_TEST_BUDGET_RESERVE_S", g_cfg.budget_reserve_s);
-		g_cfg.min_check_s = number("PETAD_TEST_MIN_CHECK_S", g_cfg.min_check_s);
+		seconds_setting("PETAD_TEST_BUDGET_RESERVE_S", g_cfg.budget_reserve_s, "the default");
+		seconds_setting("PETAD_TEST_MIN_CHECK_S", g_cfg.min_check_s, "the default");
 	}
 	// 記録の置き場所。既定は exe のあるフォルダの petad_checked_log。PETAD_LEDGER_DIR=off で記録しない。
 	string dir = sys::getenv_str("PETAD_LEDGER_DIR");
@@ -1359,6 +1468,8 @@ static int replay_graph(const string& path) {
 int main(int argc, char** argv) {
 	{
 		// checked 方式の子プロセス。やねうら王の初期化は要らない。標準入出力には触らない。
+		// 引数の末尾の FAULT(試験用の故障)は、ここでは PETAD_ENABLE_TEST_HOOKS を確かめずに受け取る。親(run_fast_check)が
+		// test_hooks のときにしか渡さないことで守っている(--fast-worker を手で起動して FAULT を渡しても、壊れるのはその子だけ)。
 		vector<string> worker_args;
 		if (petad::fastcheck::is_worker_invocation(argc, argv, worker_args))
 			return petad::fastcheck::worker_main(worker_args, [](const petad::PetaGraph& g, petad::SolveOutput& o) { petad_fast::solve(g, o); });
@@ -1387,8 +1498,9 @@ int main(int argc, char** argv) {
 	Position::init();
 	std::ios::sync_with_stdio(false);
 	string line;
+	// config_warnings は、読めなかった環境変数があるときだけ足す(無ければ応答はこれまでと同じ)。
 	std::cout << "{\"ok\":true,\"cmd\":\"ready\",\"solver\":\"" << mode_name(g_solve_mode) << "\",\"version\":" << json_string(PETAD_VERSION)
-	          << ",\"git\":" << json_string(PETAD_GIT_COMMIT) << "}" << std::endl;
+	          << ",\"git\":" << json_string(PETAD_GIT_COMMIT) << (g_config_warnings.empty() ? string() : ",\"config_warnings\":" + config_warnings_json()) << "}" << std::endl;
 	while (std::getline(std::cin, line)) {
 		if (!line.empty() && line.back() == '\r') line.pop_back();
 		std::istringstream is(line);
@@ -1427,19 +1539,18 @@ int main(int argc, char** argv) {
 			else if (cmd == "version") out = cmd_version();
 			else if (cmd == "config") out = cmd_config();
 			else if (cmd == "fast-timeout") {
-				char* end = nullptr;
-				const double v = std::strtod(arg.c_str(), &end);
-				if (end == arg.c_str() || v < 0) throw std::runtime_error("fast-timeout requires seconds (0 = automatic)");
+				double v = 0;
+				if (!parse_setting(arg, false, MAX_SETTING_SECONDS, v)) throw std::runtime_error("fast-timeout requires seconds (a plain decimal number; 0 = automatic)");
 				g_cfg.timeout_fixed_s = v;
 				out = "{\"ok\":true,\"cmd\":\"fast-timeout\",\"fast_timeout_s\":" + std::to_string(v) + "}";
 			}
 			else if (cmd == "fast-memory-limit") {
-				// 高速版の子プロセスが自分で確保できるメモリの上限(MB)。auto = グラフの3倍 + 512MB、0 = 上限なし。
+				// 高速版の子プロセスが自分で確保できるメモリの上限(MB、整数)。auto = グラフの3倍 + 512MB、0 = 上限なし。
+				// 読めない値は拒否して、設定を変えない(小数を切り捨てて 0 = 上限なしにしない)。
 				if (arg == "auto") { g_cfg.memory_limit_auto = true; g_cfg.memory_limit_bytes = 0; }
 				else {
-					char* end = nullptr;
-					const double v = std::strtod(arg.c_str(), &end);
-					if (end == arg.c_str() || v < 0 || v > 16.0 * 1024 * 1024) throw std::runtime_error("fast-memory-limit requires megabytes, 0 (no limit) or auto");
+					double v = 0;
+					if (!parse_setting(arg, true, MAX_SETTING_MEMORY_MB, v)) throw std::runtime_error("fast-memory-limit requires whole megabytes, 0 (no limit) or auto");
 					g_cfg.memory_limit_auto = false; g_cfg.memory_limit_bytes = u64(v) << 20;
 				}
 				out = "{\"ok\":true,\"cmd\":\"fast-memory-limit\",\"fast_memory_limit\":" + (g_cfg.memory_limit_auto ? string("\"auto\"") : std::to_string(g_cfg.memory_limit_bytes)) + "}";
@@ -1448,9 +1559,8 @@ int main(int argc, char** argv) {
 				// solve 1回に使ってよい秒数(ref + 高速版の検査 + 記録)。default = 1500、0 = 枠なし。
 				if (arg == "default") g_cfg.solve_budget_s = CheckedConfig().solve_budget_s;
 				else {
-					char* end = nullptr;
-					const double v = std::strtod(arg.c_str(), &end);
-					if (end == arg.c_str() || v < 0) throw std::runtime_error("solve-budget requires seconds (0 = no budget) or default");
+					double v = 0;
+					if (!parse_setting(arg, false, MAX_SETTING_SECONDS, v)) throw std::runtime_error("solve-budget requires seconds (a plain decimal number; 0 = no budget) or default");
 					g_cfg.solve_budget_s = v;
 				}
 				out = "{\"ok\":true,\"cmd\":\"solve-budget\",\"solve_budget_s\":" + std::to_string(g_cfg.solve_budget_s) + "}";
@@ -1468,6 +1578,11 @@ int main(int argc, char** argv) {
 				// 試験専用。solve 本体が失敗したときの扱い(書き出し禁止・記録)を確かめるためのもの。
 				g_cfg.test_ref_fault = arg == "on";
 				out = string("{\"ok\":true,\"cmd\":\"test-ref-fault\",\"on\":") + (g_cfg.test_ref_fault ? "true" : "false") + "}";
+			}
+			else if (cmd == "test-ledger-fault" && g_cfg.test_hooks) {
+				// 試験専用。記録の準備が例外を投げても solve が成功のまま返ることを確かめるためのもの。
+				g_cfg.test_ledger_fault = arg == "on";
+				out = string("{\"ok\":true,\"cmd\":\"test-ledger-fault\",\"on\":") + (g_cfg.test_ledger_fault ? "true" : "false") + "}";
 			}
 			else throw std::runtime_error("unknown command");
 		} catch (const std::exception& e) {
