@@ -15,7 +15,7 @@
 - 証明で「決して失敗しない」と示した検査（solve 内の正値循環、canonical certify、ties の2回目）は省く。このうち solve 内の正値循環と ties の2回目は、`-DPETAD_FAST_PARANOID` で実行させられる。
 - 正値循環の SCC は局面単位の Tarjan で、根を「距離が未確定か 9999 以上の局面」に限る。限れない経路（signed depth の戻し）では全域を見る。
 
-## 確かめたこと（2026-12-08、X3・MSVC）
+## 確かめたこと（2026-12-08、開発機・MSVC）
 
 突き合わせ試験 `test/solver_diff`（reference と safe・fast の成否・エラー文・4配列）:
 
@@ -38,9 +38,9 @@
 
 ## 確かめたこと（2026-12-09、Linux・clang++ 18.1.3 / g++ 13.3）
 
-クラウドの Linux（4コア）で確かめた。SHOGI の MSYS2 の clang とは版が違う。petad と oracle は `-flto` なしでビルドし、`test/e2e` だけは `-flto` 付きのビルドでも通した。
+クラウドの Linux（4コア）で確かめた。本番機の MSYS2 の clang とは版が違う。petad と oracle は `-flto` なしでビルドし、`test/e2e` だけは `-flto` 付きのビルドでも通した。
 
-突き合わせ試験 `test/solver_diff`（`CXX=clang++ test/stress_candidate.sh`。乱数の分布が標準ライブラリで違うので、X3 とは別の入力になる）:
+突き合わせ試験 `test/solver_diff`（`CXX=clang++ test/stress_candidate.sh`。乱数の分布が標準ライブラリで違うので、開発機とは別の入力になる）:
 
 | ビルド | 件数 | 結果 |
 |---|---|---|
@@ -50,7 +50,9 @@
 
 上の2行（186.1万件）は、解けた入力のうち、王手循環の core があるもの 約12.4万件、同点の制限があるもの 約5.2万件、signed depth の戻し経路を通るもの 2,952件を含む。`solver_diff` と `solver_bench` は、g++ と clang++ の `-Wall -Wextra` で警告が出ない。
 
-petad 全体（`src/petad.cpp` を clang++ で mingw 向けにビルドし、wine で動かした。oracle は同じ commit のやねうら王を Linux 向けにビルドしたもの。手順は `test/e2e/setup_linux.sh`）:
+petad 全体（`src/petad.cpp` を clang++ で mingw 向けにビルドし、wine で動かした。oracle は同じ commit のやねうら王を Linux 向けにビルドしたもの。手順は `test/e2e/setup_linux.sh`）。
+当時の版の結果である。2026-12-12 以降の版では、wine 上の Checked の検査は `setup_failed` になり、「checked で fast が ref と一致」の項目だけが失敗する
+（wine は Job のメモリ上限を保持しないため。README の「ビルド」）:
 
 | 試験 | 規模 | 結果 |
 |---|---|---|
@@ -63,9 +65,13 @@ petad 全体（`src/petad.cpp` を clang++ で mingw 向けにビルドし、win
 
 ## Windows 実機での追加検証（2026-12-13）
 
-認定対象は ec88397 の Checked バイナリのみ。MSYS2 clang 22.1.8、LTO 有効。24,812,661 局面で全量・差分・異常時の出力が oracle と一致した。[実測と適用範囲](reports/windows-20261213.md)。
+認定の対象は、開発用リポジトリの commit ec88397（版 2026.12.12-checked2）からビルドした Checked の実行ファイルだけである。MSYS2 clang 22.1.8、LTO 有効。
+24,812,661 局面で、全量・差分・異常時の出力が oracle と一致した。[実測と適用範囲](reports/windows-20261213.md)。
+
+その後の変更（版 2026.12.13-checked3）では、`src/petad_fast_solver.h` と、Fast の識別子の材料である `src/solve_pipeline.h`・`src/output_compare.h` は変えていない。
 
 ## 引き続き未確認の経路
+
 - 「Conflicting positive guarantees」「Cannot interrupt own checks」の経路。生成器では reference でも一度も起きない。
 - 実際の局面のグラフで、signed depth の戻し経路、depth が 9999 に届く長い一本道、双方が王手を続ける循環を通ること。e2e の定跡には無い（前の2つは `solver_diff` の合成グラフにはある）。
 
@@ -73,7 +79,7 @@ petad 全体（`src/petad.cpp` を clang++ で mingw 向けにビルドし、win
 
 petad は起動時の solve 方式をビルド時に決める（`DEFAULT_SOLVER=Ref|Fast|Checked build_dev.sh OUT.exe`）。GUI は方式を指定しない。
 
-1. SHOGI で全量検証（oracle・本番 petad・dev の ref/fast/checked・apply の経路が全部一致すること）。
-2. `DEFAULT_SOLVER=Checked` で本番に入れる。書き出しは ref の結果のままで、fast の一致は応答の `fast_check` と、世代ごとの記録（`petad_checked_log`）に残る。食い違っても失敗にはしない。
+1. 本番機で全量検証（`scripts/validate_full.py`。oracle・本番 petad・候補の ref/fast/checked・apply の経路が全部一致すること）。2026-12-13 に実施し、認定した。
+2. `DEFAULT_SOLVER=Checked` で本番に入れる。2026-12-13 に認定した Checked が、本番機で稼働している。書き出しは ref の結果のままで、fast の一致は応答の `fast_check` と、世代ごとの記録（`petad_checked_log`）に残る。食い違っても失敗にはしない。
    2026-12-12 から、fast は別プロセスで走る（fast に何が起きても ref の結果と常駐に波及しない）。仕組み・設定・入れ方・戻し方は `docs/checked-solver.md`。
-3. book1/book2/book3 の各世代の記録が `docs/checked-solver.md` §11 の基準を満たしたら、`DEFAULT_SOLVER=Fast` への切り替えを検討する。自動では切り替わらない（判定は `scripts/fast_migration_report.py`、切り替えは人が別の exe を検証して配備する）。
+3. 定跡ごと（label ごと。例: book1・book2・book3）の各世代の記録が `docs/checked-solver.md` §11 の基準を満たしたら、`DEFAULT_SOLVER=Fast` への切り替えを検討する。自動では切り替わらない（判定は `scripts/fast_migration_report.py`、切り替えは人が別の exe を検証して配備する）。

@@ -1,9 +1,15 @@
-# checked 方式（Ref の結果を書き出し、Fast を別プロセスで突き合わせる）
+# Checked 方式（Ref の結果を書き出し、Fast を別プロセスで突き合わせる）
 
 petad を `DEFAULT_SOLVER=Checked` でビルドしたときの動作、設定、記録、検証、本番への入れ方をまとめる。
-経緯と試験結果は `docs/reports/checked-hardening-20261212.md`。
+経緯と試験結果は `docs/reports/checked-hardening-20261212.md` と `docs/reports/checked-review-fixes-20261212.md`、
+Windows 実機での認定の記録は `docs/reports/windows-20261213.md`。
 
-ここで「Ref」は upstream の solver を改変せずに使う解き方（`solve_reference`）、「Fast」は `src/petad_fast_solver.h` を指す。
+方式の名前は Ref / Checked / Fast と書く。応答の JSON では小文字（`"solver":"checked"`）、ビルドの指定では `DEFAULT_SOLVER=Checked` になる。
+
+- Ref: upstream（やねうら王）の solver を改変せずに使う解き方（`solve_reference`）。
+- Fast: `src/petad_fast_solver.h`。本文では「高速版」とも書く。
+- Checked: Ref の結果を書き出し、Fast を別プロセスで走らせて突き合わせる方式。
+- 本番機: 採掘と GUI が動いている Windows の機械。`$YOSC` は、その作業フォルダー（`upstream/YaneuraOu` と `runtime` を持つ）を指す環境変数。
 
 ## 1. 保証する動作
 
@@ -13,7 +19,7 @@ petad を `DEFAULT_SOLVER=Checked` でビルドしたときの動作、設定、
 | Ref と Fast が不一致 | Ref の結果を採用。solve は `ok:true`。件数と代表例を記録 | `mismatch` |
 | Fast が例外を投げた | Ref の結果を採用して続行 | `fast_error` |
 | Fast が異常終了した（不正なメモリ参照・abort・途中で exit） | Ref の結果を採用して続行 | `crash` |
-| Fast が終わらない | 制限時間で子プロセスを強制終了し、Ref の結果を採用 | `timeout` |
+| Fast が終わらない | 制限時間で子プロセスを強制終了し、Ref の結果を採用。グラフを写し終えた時点で残り時間が 1 秒に満たなければ、子を起動せずに同じ判定にする | `timeout` |
 | Fast がメモリを使いすぎた | 子プロセスだけが上限に当たって終わる。Ref の結果を採用 | `out_of_memory` |
 | 検査を始められなかった（共有メモリを確保できない・子を起動できない・**子にメモリ上限を掛けられない**） | 子を動かさずに、Ref の結果を採用して続行 | `setup_failed` |
 | 異常が続いたので検査を休んでいる | Ref の結果を採用して続行 | `skipped`（`skip_reason` が `breaker`） |
@@ -28,7 +34,7 @@ write が書くのは常に Ref の結果である。write の応答の `solver`
 ## 2. 仕組み
 
 ```
-solve（checked）
+solve（Checked）
  1. グラフの指紋を取る
  2. Ref で解く（常駐プロセスの中。これまでと同じ手順）
       失敗したら → 記録に ref_failed を残して ok:false。ここで終わり
@@ -59,7 +65,7 @@ solve（checked）
 
 ### solve の時間枠（GUI の待機制限との関係）
 
-GUI は petad の1命令の応答を 1,800 秒までしか待たない。checked の solve は「Ref + 高速版の検査 + 記録」を1命令の中で行うので、
+GUI は petad の1命令の応答を 1,800 秒までしか待たない。Checked の solve は「Ref + 高速版の検査 + 記録」を1命令の中で行うので、
 高速版が応答しなくなったときに、その分だけ応答が遅れる。これを 1,800 秒より手前で必ず打ち切るために、solve に時間枠を設けてある。
 
 - 時間枠は既定で 1,500 秒（`PETAD_SOLVE_BUDGET_S`）。solve 命令を受け取った時刻から数える。
@@ -86,7 +92,7 @@ GUI は petad の1命令の応答を 1,800 秒までしか待たない。checked
 
 | 方式 | Fast の例外 | 異常終了 | 無限ループ | メモリ不足 | Ref の結果・次世代のグラフを壊される可能性 | 追加のメモリ（本番規模の見積もり） | 追加の時間 | 複雑さ |
 |---|---|---|---|---|---|---|---|---|
-| A. 同じプロセスで続けて実行（これまでの checked） | 捕まえられる（`std::exception` だけだった） | 常駐ごと落ちる | 常駐ごと止まる | 常駐ごと落ちるか、Ref の結果ごと失う | ある（同じアドレス空間） | Fast の作業分だけ | なし | 小 |
+| A. 同じプロセスで続けて実行（これまでの Checked） | 捕まえられる（`std::exception` だけだった） | 常駐ごと落ちる | 常駐ごと止まる | 常駐ごと落ちるか、Ref の結果ごと失う | ある（同じアドレス空間） | Fast の作業分だけ | なし | 小 |
 | B. 同じプロセスの別スレッド + 制限時間 | 捕まえられる | 常駐ごと落ちる | 検出はできるが止められない（スレッドは安全に殺せない） | A と同じ | ある | A と同じ | なし | 小 |
 | C. 別プロセスが snapshot を読み直す | 影響なし | 影響なし | 強制終了できる | 影響なし | ない | state がもう1つ分（数 GB） | load と同じ時間（本番で約46秒）が毎世代 | 中。ただし「子が作ったグラフ」と「親のグラフ」が同じである保証が別に要る |
 | **D. 別プロセス + グラフの写しを共有メモリで渡す（採用）** | 影響なし | 影響なし | 強制終了できる | 影響なし（子だけに上限） | ない | グラフの写し（局面数×9 + 手数×8 バイト。約1.7GB）+ 子の作業分。検査の間だけ | 写し + 子の起動 + 逆辺の作り直し（2百万局面の合成データで solve の約17%。§9） | 中 |
@@ -124,9 +130,9 @@ D を選んだ理由:
 
 | 命令 | 加えた項目 |
 |---|---|
-| 起動時 | `version`、`git` |
+| 起動時 | `version`、`git`（読めない環境変数があったときだけ `config_warnings`） |
 | load / apply | `file_bytes`、`file_fingerprint`（apply には `applies_since_load`、`audited`、`audit_s` も） |
-| solve | `positions`、`graph_moves`、`internal_moves`、`generation`、`graph_fingerprint`、`output_fingerprint`。checked のときは `fast_check` |
+| solve | `positions`、`graph_moves`、`internal_moves`、`generation`、`graph_fingerprint`、`output_fingerprint`。Checked のときは `fast_check` |
 | write | `solver`（結果を作った方式）、`generation`、`output_fingerprint` |
 | stats | `generation`、`applies_since_load`、`file_bytes`、`file_fingerprint`、`solve_blocked`、`fast_check` |
 
@@ -150,7 +156,7 @@ D を選んだ理由:
 | `ledger` | 記録に書けたか（`ok`）、ファイル、エラー |
 | `cumulative` / `session` | 累積の件数（同じ Fast について、再起動をまたぐ）/ この起動での件数 |
 
-これまでの checked にあった `fast_check.identical`・`fast_check.total_s`・`fast_check.diff` はそのまま残る。
+これまでの Checked にあった `fast_check.identical`・`fast_check.total_s`・`fast_check.diff` はそのまま残る。
 
 ## 5. 記録
 
@@ -159,14 +165,15 @@ D を選んだ理由:
 
 | ファイル | 中身 | 上限 |
 |---|---|---|
-| `ledger-<label>.jsonl` | checked の solve 1回につき1行（JSON）。Ref が失敗した世代も1行 | 64MB で名前を変えて新しく始める。古いものは 4 個まで残す |
+| `ledger-<label>.jsonl` | Checked の solve 1回につき1行（JSON）。Ref が失敗した世代も1行 | 64MB で名前を変えて新しく始める。古いものは 4 個まで残す |
 | `mismatch-<日時>-g<世代>-<グラフの指紋>.json` | 食い違いの詳細 | 50 個まで（`PETAD_MAX_MISMATCH_REPORTS`）。1個は代表例 16 局面・1局面 64 手まで |
-| `graph-<グラフの指紋>.bin` | 再現用のグラフの書き出し（一致以外の判定のとき） | 2 個まで（`PETAD_MAX_GRAPH_DUMPS`。本番規模で1個 約1.7GB）。空きディスクが足りなければ書かない |
+| `graph-<グラフの指紋>.bin` | 再現用のグラフの書き出し（検査を実行して、判定が `identical` でも `setup_failed` でもなかったとき。`skipped` と `setup_failed` では書かない） | 2 個まで（`PETAD_MAX_GRAPH_DUMPS`。本番規模で1個 約1.7GB）。空きディスクが足りなければ書かない |
 
 食い違いが何件あっても、記録とメモリが増え続けることはない（件数は全部数えるが、代表例は決まった数まで）。
+記録を `off` にしているとき・記録先を用意できなかったときは、詳細ファイルもグラフも書かない。
 
-`label` は環境変数 `PETAD_LABEL`（英数字と `_` `-`、32文字まで。既定は `default`）。book1・book2・book3 を別々の petad で動かすなら、
-それぞれに `PETAD_LABEL=book1` などを設定すると、記録が book ごとのファイルに分かれる。設定しない場合でも、各行に snapshot のパスが入るので、
+`label` は環境変数 `PETAD_LABEL`（英数字と `_` `-`、32文字まで。既定は `default`）。複数の定跡（例: book1・book2・book3）を別々の petad で動かすなら、
+それぞれに `PETAD_LABEL=book1` などを設定すると、記録が定跡ごとのファイルに分かれる。設定しない場合でも、各行に snapshot のパスが入るので、
 集計のときに `--label-from-source` で分けられる（§8）。複数の petad が同じファイルへ同時に追記しても、行は壊れない。
 
 ledger の1行に入るもの:
@@ -182,11 +189,15 @@ ledger の1行に入るもの:
 `fast_solver` は「Fast のヘッダー・`solve_pipeline.h`・`output_compare.h`・コンパイラの版・コンパイルのフラグ」から作る 16 桁で、
 これが変わると累積は 0 から数え直す（別の Fast の実績を引き継がない）。
 
+累積は、起動後の最初の記録のときに、同じ `fast_solver` の最後の行から引き継ぐ。記録先が後から使えるようになった場合は、
+それまでにこの起動で数えた分を、引き継いだ値に足す（`config` の応答の `ledger.note` に出る）。記録できなかった世代も累積には入るので、
+累積の世代数は、残っている行の数より多いことがある。
+
 ### 食い違いを調べる
 
 1. 応答か ledger の `fast.report` にあるファイルを見る。件数、配列ごとの件数、最初の位置、代表例（局面の sfen、Ref と Fast の値、その局面の手と子局面の値）、
    snapshot とビルドの識別が入っている。
-2. `graph_dump` があれば、`petad.exe --replay-graph <ファイル>` で、同じグラフを Ref と Fast で解き直して比べられる（常駐しない。終了コード 0 = 一致、1 = 不一致）。
+2. `graph_dump` があれば、`petad.exe --replay-graph <ファイル>` で、同じグラフを Ref と Fast で解き直して比べられる（常駐しない。終了コード 0 = 一致、1 = 不一致、またはグラフの指紋がファイルのヘッダーの値と違う、2 = ファイルを読めない）。
    やねうら王なしでビルドできる `test/graph_replay` でも同じことができる（別の機械・別のコンパイラで再現するため）。
 3. snapshot そのものが残っていれば、`file_fingerprint`（`petad.exe --fingerprint <ファイル>` で取れる）で同じファイルかを確かめてから load して solve する。
 
@@ -199,21 +210,28 @@ GUI は何も渡さないので、既定のままで動く。変えるときは�
 | `PETAD_LEDGER_DIR` | exe のフォルダの `petad_checked_log` | 記録の場所。`off` で記録しない |
 | `PETAD_LABEL` | `default` | 記録を分ける名前（book ごと） |
 | `PETAD_FAST_TIMEOUT_S` | 0（自動） | 子の制限時間（秒）。自動は「Ref の solve 時間の3倍」と 180 秒の大きいほう |
-| `PETAD_FAST_MEM_LIMIT_MB` | 自動 | 子が自分で確保できるメモリの上限。自動は「共有するグラフの3倍 + 512MB」。0 で上限なし |
+| `PETAD_FAST_MEM_LIMIT_MB` | 自動 | 子が自分で確保できるメモリの上限（MB、整数）。未設定・空・`auto` は自動（共有するグラフの3倍 + 512MB）。`0` は上限なし（明示したときだけ） |
 | `PETAD_SOLVE_BUDGET_S` | 1500 | solve 1回（Ref + 検査 + 記録）の時間枠（秒）。GUI の待機制限（1,800 秒）より短くしておく。0 で枠なし（勧めない） |
 | `PETAD_FAST_BREAKER` | 2 | 子の異常がこの回数続いたら検査を休む。0 で休まない |
 | `PETAD_FAST_RETRY_EVERY` | 12 | 休んでいる間、この世代数ごとに1回試す。0 で再起動まで試さない |
 | `PETAD_MAX_MISMATCH_REPORTS` / `PETAD_MAX_GRAPH_DUMPS` | 50 / 2 | 詳細ファイルとグラフ書き出しの個数の上限 |
 | `PETAD_AUDIT_EVERY` | 0（しない） | apply の N 回に1回、差分で作ったグラフを全局面の作り直しと突き合わせる（食い違えば apply を失敗させる）。本番規模では load と同じくらいの時間が掛かる |
-| `PETAD_ENABLE_TEST_HOOKS` | なし | `1` のときだけ試験用の命令（`test-fast-fault`・`test-ref-fault`）を受け付ける。本番では設定しない |
+| `PETAD_ENABLE_TEST_HOOKS` | なし | `1` のときだけ、試験用の命令（`test-fast-fault`・`test-ref-fault`・`test-ledger-fault`）と下の試験用の変数を受け付ける。本番では設定しない |
+| `PETAD_TEST_TRUST_JOB` / `PETAD_TEST_BUDGET_RESERVE_S` / `PETAD_TEST_MIN_CHECK_S` | なし / 60 / 30 | 試験専用。`PETAD_ENABLE_TEST_HOOKS=1` のときだけ有効。順に、Job の設定の読み戻しを省く（`1`。wine での試験用）、後始末の余裕の秒数、検査をする最小の残り秒数 |
 
-加えた命令（どれも1行の JSON を返す）: `version`、`config`、`fast-timeout 秒`、`fast-memory-limit MB|auto`、`solve-budget 秒|default`、`fast-check reset`。
+数値の環境変数が受け付けるのは 10 進の数だけである。秒数は小数と `1e3` の形の指数も書ける。回数・個数・MB は整数だけ。
+符号・`inf`・`nan`・16 進・余分な文字の付いた値と、範囲外の値（秒数と回数は 10 億まで、MB は 16TiB 相当まで）は読めない値として扱う。
+読めない値は使わず、その項目は既定値のままで起動する（起動は止めない。読めない値が「上限なし」「枠なし」になることはない）。
+読めなかった変数は、`config` の応答の `warnings`（配列。無ければ空）と、起動時の応答の `config_warnings`（読めない値があったときだけ付く）に出る。
+
+加えた命令（どれも1行の JSON を返す）: `version`、`config`、`fast-timeout 秒`（0 = 自動）、`fast-memory-limit MB|auto`（MB は整数。0 = 上限なし）、
+`solve-budget 秒|default`（0 = 枠なし）、`fast-check reset`。数値は環境変数と同じ形だけを受け付ける。読めない値は `ok:false` で拒否し、設定は変えない。
 
 メモリ上限を 0（上限なし）にすると、子は Job には入るが、メモリの上限は掛からない。採掘と同じ機械で動かす本番では、既定（自動）のままにする。
 認定（§8）は、既定の設定で、上限が掛かったことを確かめた上で子が動いたことを要求する。
-起動時の引数（常駐せずに終わる）: `--version`、`--fingerprint FILE`、`--replay-graph FILE`。
+起動時の引数（常駐せずに終わる）: `--version`、`--fingerprint FILE`、`--replay-graph FILE`。ほかの引数を付けると、`ok:false` を1行出して終了コード 2 で終わる。
 
-## 7. checked 以外にも入れた保護（方式によらない）
+## 7. Checked 以外にも入れた保護（方式によらない）
 
 - **失敗した load / apply の後は solve を拒否する。** apply が失敗すると state は前の snapshot のまま残る（次の apply のため）。
   その state を解いて新しい名前で書き出すと「古い世代を新しい世代として配備する」ことになるので、次の load / apply が成功するまで solve は `ok:false` を返す。
@@ -222,21 +240,27 @@ GUI は何も渡さないので、既定のままで動く。変えるときは�
   既にあるファイルは上書きしない。
 - **壊れた snapshot で落ちない。** 局面の符号列（PackedSfen）を、upstream の復号へ渡す前に形を確かめる（`src/packed_sfen_check.h`）。
   読んでいる間に大きさが変わるファイル（書き込み途中）は読み込みを失敗させる。
+  各局面が申告する手数の合計がファイルの手の領域に収まらない YBB は、メモリを確保する前に拒否する（`ybb moves out of range: …`。
+  同じ手の領域を複数の局面で使い回して合計が収まらなくなるファイルも拒否される。upstream と petad が書く YBB は、領域を重ねない）。
 - 命令の処理で起きた例外は、種類を問わず `ok:false` の応答にする。スレッドを作れなかったときは、作れた分だけで続ける。
 - 応答の文字列は、制御文字も JSON の決まりどおりに逃がす。
 
-## 8. 検証と認定（`scripts/validate_on_shogi.py`）
+## 8. 検証と認定（`scripts/validate_full.py`）
 
 本番へ入れる exe は、このスクリプトが **その exe そのものを** 検証して認定したものに限る。手順はスクリプトの先頭の説明のとおり。要点:
 
+- 入力と道具の場所は、`$YOSC` の下の本番の配置が既定で、引数で個別に指定できる（`--snapshot`・`--previous`・`--backup`・`--oracle`・`--production`・
+  `--bash`・`--work`。README の「全量検証と認定」）。足りないものがあれば、検証を始める前に、指定すべき引数を示して止まる（終了コード 2）。
 - 候補 `petad_checked.exe` を最初に1個ビルドし、全部の実行にそれを使い、最後に SHA-256 が変わっていないことを確かめる。
-- 必須の検査（約100件）がすべて合格し、検査を1つも省略していないときだけ `CERTIFIED.json` を書く。それ以外は `NOT_CERTIFIED.json`。
+  Windows では、同じ候補で先に小規模 E2E（`test/e2e/run.py`）を実行し、失敗したら全量には進まない。
+- 必須の検査（約150件。2026-12-13 の認定では147件）がすべて合格し、検査を1つも省略していないときだけ `CERTIFIED.json` を書く。それ以外は `NOT_CERTIFIED.json`。
   不合格があれば、候補の名前を `REJECTED_petad_checked.exe.bin` に変える。
 - 不合格になるもの: oracle と SHA-256 が違う / 出力ファイルが無い / `fast_check.identical` が true でない / 応答に必要な項目が無い /
   子がメモリ上限を確かめずに動いた / solve が GUI の待機制限に収まらない設定・実測だった /
   突き合わせた局面数が全局面でない / 命令が失敗した / 応答が制限時間内に来ない / 終了コードが 0 でない / 故障の試験で期待した判定にならない /
   失敗した load・apply の後に書き出せてしまう / 候補の exe が検証の間に変わった。
 - `--skip-oracle`・`--skip-production`・`--skip-faults`・`--allow-dirty` を使うと、不合格が無くても認定しない（終了コード 3）。
+- 終了コード: 0 = 認定 / 1 = 不合格あり / 3 = 不合格は無いが検査を省略したので認定しない / 2 = 始められなかった。`scripts\validate_full.cmd` も同じ値を返す。
 - 故障の試験は、候補の exe に対して `PETAD_ENABLE_TEST_HOOKS=1` を付けたときだけ有効になる命令で行う。本番の起動では有効にならない。
   メモリ上限が実際に効くこと（子の最大使用量が上限付近で止まること）も、ここで確かめる。
 - **メモリ上限**: 通常の solve のすべてで、子が「上限つきの囲いに入ったことを確かめてから」動いたこと（`worker.contained`・`worker.memory_limited` が true）を要求する。
@@ -251,21 +275,24 @@ GUI は何も渡さないので、既定のままで動く。変えるときは�
 
 ## 9. 時間とメモリ
 
-測ったのは Linux 上の合成データである。本番（Windows・実データ）では測っていない。数字の出どころは `docs/reports/checked-review-fixes-20261212.md` §4・§5.4。
+下の表は Linux 上の合成データで測ったものである。数字の出どころは `docs/reports/checked-review-fixes-20261212.md` §4・§5.4。本番機（Windows・実データ）での実測は表の下にある。
 
-| 規模 | Ref だけの solve | checked の solve | うち検査 | 共有メモリ | 子が自分で確保した量 |
+| 規模 | Ref だけの solve | Checked の solve | うち検査 | 共有メモリ | 子が自分で確保した量 |
 |---|---|---|---|---|---|
 | 200 万局面・675 万手（合成 snapshot、3 スレッド） | 4.0 秒 | 4.8 秒 | 0.7 秒 | 86MB | 103MB |
 | 2,480 万局面・8,269 万手（合成 snapshot、4 スレッド） | 80 秒 | 91 秒 | 15 秒 | 1,057MB | 1,132MB |
 | 2,480 万局面・1 億 7,299 万手（合成グラフ、検査の部分だけ） | — | — | 11.5 秒 | 1,746MB | 1,091MB |
 
-- checked で増える時間は、グラフの指紋（solve の前と write の前）、グラフの写し、子プロセスの起動と逆辺の作り直し、Fast の solve、突き合わせ。
+本番機での実測（2026-12-13 の認定。実データ 24,812,661 局面、版 2026.12.12-checked2、採掘は停止。`docs/reports/windows-20261213.md`）:
+初回の Checked の solve は 154.8 秒。うち検査の全体が 13.0 秒で、子の計算は 9.5 秒。常駐の peak commit は 6.83 GiB、子の最大メモリは 1.25 GiB。
+
+- Checked で増える時間は、グラフの指紋（solve の前と write の前）、グラフの写し、子プロセスの起動と逆辺の作り直し、Fast の solve、突き合わせ。
   合成データでは、Ref の solve の 1〜2 割だった。
 - 常駐プロセス自身の最大メモリは増えない（検査の前に Ref の逆辺の表を手放すので、写しを持つ時点の使用量は Ref の solve 中より少ない）。
   機械全体では、検査の間だけ「共有メモリ（グラフの写し + 結果の置き場）+ 子の確保分」が加わる。合成データでは 2.2〜2.8GB だった。
 - 共有メモリの大きさは計算で決まる: グラフの写しが 局面数×9 + 手数×8 バイト、結果の置き場が 局面数×9 バイト。本番（2,480 万局面・約 1.9 億手）なら合わせて約 2.0GB。
 - 子の確保分は、Linux での「実際に触った量」を標本で取った値である。Windows が上限と比べるのは commit で、これより大きくなり得る。本番のグラフの形でも変わる。
-  自動の上限（グラフの写しの 3 倍 + 512MB。本番の見積もりで約 5.5GB）に当たるかどうかは、SHOGI での実測で確かめる。
+  自動の上限（グラフの写しの 3 倍 + 512MB。本番の見積もりで約 5.5GB）に対して、本番機での実測（上記）は 1.25 GiB だった。
 - 認定のときの report.md に、その機械・その snapshot での実測（`peak commit`、子の最大メモリ、各区間の秒数、GUI の待機制限に対する余裕）が出る。
 - 前の版の文書にあった「子の作業分 約 3〜4GB・合わせて約 5〜6GB」という見積もりは、測り方の誤り（子の値に親の大きさが混ざっていた）に基づくもので、取り下げる。
 
@@ -277,8 +304,9 @@ GUI は何も渡さないので、既定のままで動く。変えるときは�
 
 1. 採掘を止める（検証は空きメモリ 12GB 以上を要求する）。
 2. このリポジトリの作業コピーを、入れたい commit にする。未コミットの変更が無いこと。
-3. `scripts\validate_on_shogi.cmd` を実行する。終了まで待つ（oracle が本番規模で約10分、全体でその数倍）。
-4. 作業フォルダ（`C:\petad_work\<日時>\`）に `CERTIFIED.json` があることを確かめる。`NOT_CERTIFIED.json` なら入れない。`report.md` の不合格・省略の欄を見る。
+3. `scripts\validate_full.cmd` を実行する。終了まで待つ（全体で1時間半ほど。2026-12-13 の実測は約97分。うち oracle が約10分）。
+4. 作業フォルダ（既定は `<リポジトリ>\build\validate\<日時>\`。`PETAD_VALIDATE_WORK` か `--work` で変えられる。snapshot の10倍ほどの空きが要る）に
+   `CERTIFIED.json` があることを確かめる。`NOT_CERTIFIED.json` なら入れない。`report.md` の不合格・省略の欄を見る。
 5. `CERTIFIED.json` の `candidate.sha256` を控える。
 6. `report.md` の次の実測を見て、採掘と同時に動かせるかを判断する（認定されていても、ここは人が見る）。
    - 「solve の時間とメモリ」: 子の最大メモリと上限（上限に近ければ、採掘中に `out_of_memory` になり得る）、常駐の peak commit
@@ -290,9 +318,9 @@ GUI は何も渡さないので、既定のままで動く。変えるときは�
 7. GUI と常駐の petad を止める（稼働中の exe は置き換えない）。
 8. いまの `runtime\petad\petad.exe` を、日付を付けた名前で同じフォルダの外へ写して残す（戻すときに使う。SHA-256 も控える）。
 9. 認定された `petad_checked.exe` を `runtime\petad\petad.exe` として置く。置いたファイルの SHA-256 が、手順 5 の値と同じことを確かめる。
-10. book1・book2・book3 を別々の petad で動かしているなら、それぞれの起動に `PETAD_LABEL` を設定する（できなければ設定しなくてよい。§5）。
+10. 複数の定跡（例: book1・book2・book3）を別々の petad で動かしているなら、それぞれの起動に `PETAD_LABEL` を設定する（できなければ設定しなくてよい。§5）。
 11. GUI を起動する。最初の世代で次を確かめる。
-    - 起動時の応答が `"solver":"checked"` で、`version`・`git` が認定したものと同じ
+    - 起動時の応答が `"solver":"checked"` で、`version`・`git` が認定したものと同じ。`config_warnings` が付いていない
     - solve の応答の `fast_check.identical` が true、`fast_check.ledger.ok` が true、`fast_check.worker.memory_limited` が true、`fast_check.budget_limited` が false
     - `runtime\petad\petad_checked_log\ledger-<label>.jsonl` に行が増える
     - 出力が従来どおり GUI の後段（READY の判定など）を通る
@@ -306,8 +334,8 @@ GUI は何も渡さないので、既定のままで動く。変えるときは�
 - `fast_check.budget_limited` が true、または `skip_reason` が `time_budget` の世代。Ref の solve が長くなって、時間枠に近づいている。
   GUI の待機制限（1,800 秒）に対する余裕が減っているので、原因（データの増加・採掘の負荷）を見る。
 - 1周期（apply + solve + write）の時間と、機械全体の空きメモリ。採掘と同時に動かしたときの値は、入れてから測る。
-- 定期的に（最初は毎日、安定したら間隔を空けて）、その日の snapshot 1つで `validate_on_shogi` か oracle 比較を行う。
-  checked が確かめるのは「Ref と Fast の一致」で、「Ref（petad の差分更新を含む）と oracle の一致」ではないためである。
+- 定期的に（最初は毎日、安定したら間隔を空けて）、その日の snapshot 1つで `scripts/validate_full.py` か oracle 比較を行う。
+  Checked が確かめるのは「Ref と Fast の一致」で、「Ref（petad の差分更新を含む）と oracle の一致」ではないためである。
 
 ### 戻す
 
@@ -319,7 +347,8 @@ GUI は何も渡さないので、既定のままで動く。変えるときは�
 - oracle 比較で不一致が出た（このときは配備も止める）
 
 手順: GUI と petad を止める → 手順 8 で残した exe を `runtime\petad\petad.exe` に戻す → SHA-256 を確かめる → GUI を起動する。
-`petad_checked_log` は残してよい（前の exe は読まない）。前の exe は環境変数を見ないので、設定を戻す必要はない。
+`petad_checked_log` は残してよい。前の exe が Checked より前の版（2026-11-04 版）なら、記録も環境変数も見ないので、設定を戻す必要はない。
+前の exe も Checked なら、Fast の識別子（`fast_solver`）が同じである限り、記録の累積を引き継ぐ。
 戻した後の最初の世代は GUI が load からやり直す（常駐の state は exe を止めた時点で無くなっている）。
 
 ## 11. Fast 単独移行の判定基準
@@ -361,25 +390,29 @@ label ごと・Fast の識別子ごとに、次をすべて満たすと `eligibl
 8. 同じ期間に、oracle との全量比較（§10「入れた後に見るもの」）で不一致が 1 件も無い
 9. 切り替える Fast 単独の exe の Fast が、実績を積んだものと同じである（ヘッダーの SHA-256 が ledger の `build.fast_solver_sha256` と同じ。
    コンパイラとフラグも同じ）
-10. Fast 単独の exe そのものを、全量で oracle と突き合わせてある（`validate_on_shogi.py` は checked の候補を認定するためのもので、
+10. Fast 単独の exe そのものを、全量で oracle と突き合わせてある（`validate_full.py` は Checked の候補を認定するためのもので、
    Fast 単独の候補を認定する手順は、移行を決めるときに別に用意する）
-11. 戻し方（checked の exe へ戻す手順）を用意してある
+11. 戻し方（Checked の exe へ戻す手順）を用意してある
 
 ### この基準で分かること・分からないこと
 
 - 300 世代連続で一致し、異常が 0 件のとき、統計的に言えるのは「1世代あたりの不一致の確率は、95% の信頼度でおよそ 1% 以下」という程度である（3 ÷ 世代数）。
   1,000 世代なら 0.3% 以下。世代数を増やせば小さくなるが、0 にはならない。数字は `--min-generations` で引き上げられる。
-- 実データでの一致は、その期間に現れた形のグラフについての実績である。期間中に一度も現れなかった形（`docs/fast-solver.md` の「まだ確かめていないこと」にある経路など）は確かめられていない。
+- 実データでの一致は、その期間に現れた形のグラフについての実績である。期間中に一度も現れなかった形（`docs/fast-solver.md` の「引き続き未確認の経路」にある経路など）は確かめられていない。
 - Fast 単独にすると、Ref による保護は無くなる。Fast の誤りは、oracle との比較をするまで検出されない。移行後も、定期的な oracle 比較は続ける必要がある。
 - したがって、この基準は「移行してよい」ことの証明ではなく、「移行を検討できるだけの実績がある」ことの確認である。
 
 ## 12. 既知の限界
 
-- 実際の Windows（SHOGI）・本番の clang ビルド・実データでは、この版はまだ動かしていない（`docs/reports/checked-hardening-20261212.md` §6、
-  `docs/reports/checked-review-fixes-20261212.md` §6）。本番と同じ大きさで動かしたのは、Linux 上の合成データだけである。
+- 実際の Windows（本番機）・本番の clang ビルド・実データでは、2026-12-13 に認定の全量検証を1回通した（版 2026.12.12-checked2。
+  `docs/reports/windows-20261213.md`）。その exe が本番機で稼働している。採掘と同時の負荷での時間とメモリ、GUI と組み合わせた動作、
+  長期の運用は、検証としては確かめていない（運用の中で見る。§10「入れた後に見るもの」）。
+- 2026-12-13 の認定の後で、異常時の扱いを直した（版 2026.12.13-checked3。数値の設定の検査、手数が収まらない YBB の拒否、記録の累積の引き継ぎなど）。
+  ソースが変わったので、この版の exe は、改めて全量検証で認定してから本番に入れる。Fast の識別子の材料（`src/petad_fast_solver.h`・
+  `src/solve_pipeline.h`・`src/output_compare.h`）は変えていない。
 - Ref の異常（終わらない・落ちる）からは守らない。Ref の solve だけで GUI の待機制限（1,800 秒）を超える場合も、petad の側では防げない。
 - 子にメモリ上限を掛けられたことを確かめられない環境では、高速版は一度も動かない（毎世代 `setup_failed`、続けば休止）。
-  wine がこれに当たる（Job の設定を読み戻すと 0 が返る）。実際の Windows で読み戻しが期待どおりに働くことは、SHOGI での認定のときに初めて確かめられる。
+  wine がこれに当たる（Job の設定を読み戻すと 0 が返る）。実際の Windows で読み戻しが期待どおりに働くことは、2026-12-13 の認定で確かめた（通常の solve のすべてで `worker.contained`・`worker.memory_limited` が true）。
 - GUI の待機制限が 1,800 秒であること、GUI が応答の未知の項目を無視することは、GUI のソースを見て確かめたものではない（このリポジトリに GUI は無い）。
 - 壊れた snapshot のうち、形は正しいが将棋として成り立たない局面（王手を放置した手番など）は、そのまま upstream の処理へ渡る。
   試験した範囲（約190種類の壊し方）では落ちず、受け付けて solve が成功したものは oracle と同じ出力になったが、すべての入力について保証するものではない。
