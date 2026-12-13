@@ -1,10 +1,10 @@
 # petad
 
-petad は、将棋の定跡（やねうら王の YBB 形式）をメモリに保持し、採掘で増えた・変わった局面だけを反映してペタショック化する常駐プログラムです。
+petad は、将棋の定跡（やねうら王の YBB 形式）をメモリに保持し、増えた・変わった局面だけを反映してペタショック化する常駐プログラムです。数千万局面の定跡でも、直した手や掘り足した局面を、次の対局や数局後までに反映できます。
 
 やねうら王の `makebook peta_shock` は、実行のたびに定跡全体を読み込んでグラフを作り直します。petad は常駐してグラフを持ち続け、新しい snapshot との差分だけを反映します。正しさの基準は、**同じ入力に対するやねうら王の `makebook peta_shock` の出力とバイト単位で一致すること**です。
 
-- 約2,481万局面の実際の定跡で、Checked の solve は本番機で約155秒、開発機で約112秒でした（2026-12-13、どちらも Windows。[本番機の記録](docs/reports/windows-20261213.md)、[開発機の記録](docs/reports/windows-20261213-checked3.md)）。
+- 約2,481万局面の実際の定跡で、新しい snapshot の反映から書き出しまで約2分でした（Windows の開発機、3スレッド、採掘なし。増えたのは55局面）。最初の読み込みは約3分半です。同じ機械での `makebook peta_shock` は約15分でした（2スレッド）。[記録](docs/reports/windows-20261213-checked3.md)
 - 解く部分（solver）は、やねうら王の solver を改変せずに使う **Ref** と、同じ結果を返すように書いた別実装の **Fast** を持ちます。
 - 本番用の構成は **Checked** です。Ref の結果だけを書き出し、Fast を別プロセスで走らせて全局面の結果を照合し、記録を残します。Fast に何が起きても、書き出す結果と常駐プロセスには影響しません。
 
@@ -85,6 +85,39 @@ petad は標準入力から1行1命令を受け取り、命令ごとに1行の J
 - 設定は環境変数（`PETAD_LABEL`、`PETAD_LEDGER_DIR`、`PETAD_FAST_MEM_LIMIT_MB` など）で渡します。何も設定しなくても動きます。数値の変数に読めない値があると、既定値のままで起動し、`config` の応答の `warnings` に出ます。
 - 命令・応答・設定の全体は [src/petad.cpp](src/petad.cpp) の冒頭と [docs/checked-solver.md](docs/checked-solver.md)（§4〜§6）にあります。
 - 本番では、採掘を管理する GUI が petad を子プロセスとして起動します。
+
+### 直した定跡を次の対局までに反映する
+
+1. 対局の前に petad を起動し、いまの定跡を読み込んでおきます（Windows の例）。
+
+   ```
+   build\petad_checked.exe
+   load C:\book\book1.ybb
+   ```
+
+2. 定跡を直したら、定跡全体を新しい YBB ファイルに保存し、起動したままの petad に次の3行を送ります。
+
+   ```
+   apply C:\book\book2.ybb
+   solve
+   write C:\book\peta2.ybb
+   ```
+
+3. それぞれの応答が `"ok":true` であることを確かめ、できた `peta2.ybb` を対局に使います。次に直したときは、2 から繰り返します。
+
+- `load` と `apply` に渡すのは、ペタショック化する前の定跡です。`apply` にも、差分ではなく直した後の定跡全体を渡します。差分は petad が取ります。
+- 読み書きできるのは YBB だけです。`.db` は、[YaneuraOu-ScriptCollection](https://github.com/yaneurao/YaneuraOu-ScriptCollection) の `makebook/convert_db_to_ybb.py` などで先に変換してください。その時間は別にかかります。
+- 起動している間はメモリを使い続けます。約2,481万局面での最大は 8.1 GiB でした。採掘と同時に動かすと、計算の時間は長くなります。
+
+### BookMiner と組み合わせる
+
+YBB で保存する BookMinerCpp なら、改造せずに組み合わせられます。BookMinerCpp の資料に基づく手順で、通しの試験はしていません。
+
+1. BookMiner の `w` で、定跡を `book/backup/book_miner-<日時>_<局面数>.ybb` に保存します。
+2. そのファイルを petad に `apply`（初回は `load`）し、`solve` の後、`book/backup/peta_book-<同じ日時>_<同じ局面数>.ybb` に `write` します。
+3. BookMiner の `r` で、最新の `peta_book` を読み込みます。
+
+BookMiner の自動補充は、補充のたびに BookMiner 自身が `makebook peta_shock` を実行します。自動補充も petad で行うには、BookMiner の側の改造が必要です。
 
 ## ビルド
 
