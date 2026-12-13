@@ -111,15 +111,26 @@ petad は標準入力から1行1命令を受け取り、命令ごとに1行の J
 
 ### BookMiner と組み合わせる
 
-YBB で保存する BookMinerCpp なら、改造せずに組み合わせられます。2026-12-13 時点の BookMinerCpp のソースと資料に基づく手順で、通しの試験はしていません。
+YBB で保存する BookMinerCpp なら、改造せずに組み合わせられます。[補助スクリプト](scripts/bookminer_petad.py)を使うと、直した定跡の反映は「保存、Enter、読み込み」で済みます。
 
-1. BookMinerCpp の `w` で、定跡を `book/backup/book_miner-<日時>_<局面数>.ybb` に保存します。
-2. そのファイルを petad に `apply`（初回は `load`）し、`solve` の後、`book/backup/peta_book-<同じ日時>_<同じ局面数>.ybb` に `write` します。
-3. BookMinerCpp の `r` で、最新の `peta_book` を読み込みます。GUI の自動補充（自動enqueue）は、読み込み済みの `peta_book` から次に掘る局面を選ぶので、次に `peta_book` が読み込み直されるまで、補充には petad の結果が使われます。
+1. 対局の前に、コマンド プロンプトで、petad のリポジトリの直下から補助スクリプトを起動します。petad を立ち上げ、最新の保存を読み込んで待ちます。
 
-上の手順は手で行うもので、BookMiner が自分で行うペタショック化（`p`・`pl` と、GUI が定期自動保存の何回かに1回行うもの）は petad に替わりません。BookMiner は、設定の `peta_shock_engine_path` に書かれた実行ファイルを起動して `makebook peta_shock` を送ります。petad はこの呼び出しを受けられないので、ここに petad を指定しても動きません。替えるには、呼び出しを受けて、起動したままの petad に渡す実行ファイルが別に必要です。このリポジトリには含みません。
+   ```
+   py scripts\bookminer_petad.py C:\path\to\BookMiner\book\backup
+   ```
 
-GUI の自動のペタショック化は、設定の `auto_peta_shock_every_n_saves` を 0 にすると止まります（既定は 3）。止めずに使うと、BookMiner が同じ名前の `peta_book` を先に作ることがあり、その場合は petad の `write` が失敗します。
+2. 定跡を直したら、BookMinerCpp の `w`（GUI では「DB手動保存」）で保存します。
+3. 補助スクリプトの画面で Enter を押します。最新の保存を反映し、同じフォルダーに `peta_book` を書き出します。
+4. BookMinerCpp の `r`（GUI では「peta_read」）で、その `peta_book` を読み込みます。GUI の自動補充（自動enqueue）は、読み込み済みの `peta_book` から次に掘る局面を選ぶので、次に `peta_book` が読み込み直されるまで、補充には petad の結果が使われます。
+
+- 補助スクリプトは、既にあるファイルの上書き・削除をせず、BookMiner には何も送りません。`q` で petad と一緒に終了します。
+- 前の節のように、手で `apply`・`solve`・`write` を送っても同じです。その場合は、`book_miner-<日時>_<局面数>.ybb` に対して、同じ日時と局面数の `peta_book-<日時>_<局面数>.ybb` に書き出します。
+- 2026-12-13 時点の BookMinerCpp と約1,200局面の小さな定跡で、保存から読み込みまでを通し、BookMiner 自身の変換（`pl`）とバイト単位で一致することを確かめました。GUI のボタンではなく、同じ命令を送って試しています。大きな定跡で BookMiner の保存と読み込みにかかる時間は測っていません。
+- Python 版の BookMiner は `.db` で保存するので、補助スクリプトの対象外です。
+
+BookMiner が自分で行うペタショック化（`p`・`pl` と、GUI が定期自動保存の何回かに1回行うもの）は、petad に替わりません。BookMiner は、設定の `peta_shock_engine_path` に書かれた実行ファイルを起動して `makebook peta_shock` を送ります。petad はこの呼び出しを受けられないので、ここに petad を指定しても動きません。替えるには、呼び出しを受けて、起動したままの petad に渡す実行ファイルが別に必要です。このリポジトリには含みません。
+
+GUI の自動のペタショック化は、設定の `auto_peta_shock_every_n_saves` を 0 にすると止まります（既定は 3）。止めずに使うと、BookMiner が同じ名前の `peta_book` を先に作ることがあり、その場合、petad は書き出しません。
 
 ## ビルド
 
@@ -269,7 +280,7 @@ scripts\validate_full.cmd --snapshot C:\input\new.ybb --previous C:\input\old.yb
 | `src/` | petad 本体 |
 | `solver/upstream/` | やねうら王の solver ヘッダーの写し（やねうら王なしの試験と、upstream.lock との照合に使う） |
 | `build.sh`、`build_dev.sh` | Windows（MSYS2）でのビルド |
-| `scripts/` | 全量検証（`validate_full`）、Fast 移行の判定（`fast_migration_report.py`。報告のみ）、ビルド識別情報の埋め込み |
+| `scripts/` | BookMinerCpp と組み合わせる補助スクリプト（`bookminer_petad.py`）、全量検証（`validate_full`）、Fast 移行の判定（`fast_migration_report.py`。報告のみ）、ビルド識別情報の埋め込み |
 | `test/e2e/` | 小さな定跡での petad 全体の回帰試験。`setup_linux.sh` は Windows 用 exe を wine で試す準備 |
 | `test/linux/` | Linux でのビルド（`build_linux.sh`。`build_candidate.sh` は、検証スクリプトの試験が候補のビルドに使う） |
 | `test/integration/` | 常駐処理・別プロセスでの検査の結合試験（`run_tests.py`）、検証スクリプトの試験（`test_validate.py`）、時間の比較（`perf_compare.py`） |
