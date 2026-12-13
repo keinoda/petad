@@ -81,6 +81,7 @@ petad は標準入力から1行1命令を受け取り、命令ごとに1行の J
 
 - ほかの命令: `verify-graph`・`check-retro`（差分で作ったグラフの検査）、`solver ref|safe|fast|checked`（方式の切り替え）、`solve-compare`（Ref とも解いて一致を確かめる）、`version`、`config`、`fast-timeout`、`fast-memory-limit`、`solve-budget`、`fast-check reset`。
 - 起動時の引数（常駐せずに終わる）: `--version`、`--fingerprint FILE`、`--replay-graph FILE`。
+- `write` は `PATH.tmp` に書いてから改名します。残っていた `PATH.tmp` は置き換えるので、複数の petad から同じ `PATH` へ同時に書き出さないでください。
 - `load`・`apply` が失敗した後は、次の `load`・`apply` が成功するまで `solve` を拒否します。
 - 設定は環境変数（`PETAD_LABEL`、`PETAD_LEDGER_DIR`、`PETAD_FAST_MEM_LIMIT_MB` など）で渡します。何も設定しなくても動きます。数値の変数に読めない値があると、既定値のままで起動し、`config` の応答の `warnings` に出ます。
 - 命令・応答・設定の全体は [src/petad.cpp](src/petad.cpp) の冒頭と [docs/checked-solver.md](docs/checked-solver.md)（§4〜§6）にあります。
@@ -145,8 +146,8 @@ python3 test/integration/run_tests.py --bin "$WORK/bin" --work "$WORK/it"       
 python3 test/integration/test_validate.py --linux-work "$WORK" --work "$WORK/vt" --jobs 3    # 約20分
 ```
 
-- `run_tests.py` は、常駐処理・別プロセスでの検査・故障の注入などの結合試験です。`--work` の下の `<variant>/` は、始めるときに消されます。`protocol` は `--baseline`（改良前の petad。作り方はスクリプトの先頭）が無ければ SKIPPED、`disk_full` は root でなければ SKIPPED になります。どちらも正常です。
-- `test_validate.py` は、全量検証スクリプトそのものの試験です。`--work` は始めるときに丸ごと消されます。git で clone した作業コピーで実行してください。未コミットの変更がある間は、正しい候補でも「認定しない（終了コード 3）」になります（それが正しい動作です）。
+- `run_tests.py` は、常駐処理・別プロセスでの検査・故障の注入などの結合試験です。始めるときに、`--work` の中の前回の結果を消します。`--work` に指定できるのは、新しい場所か、空のフォルダーか、前にこの試験が使ったフォルダーだけです。`protocol` は `--baseline`（改良前の petad。作り方はスクリプトの先頭）が無ければ SKIPPED、`disk_full` は root でなければ SKIPPED になります。どちらも正常です。
+- `test_validate.py` は、全量検証スクリプトそのものの試験です。`--work` の下に実行ごとの一時フォルダーを作り、すべて期待どおりなら、それだけを消します。git で clone した作業コピーで実行してください。未コミットの変更がある間は、正しい候補でも「認定しない（終了コード 3）」になります（それが正しい動作です）。
 - `build_linux.sh "$WORK" release asan tsan mingw` のように指定すると、サニタイザー付き（libclang-rt-dev が必要）と Windows 用（MinGW-w64 でビルドし、wine で実行）も作ります。`run_tests.py --variant asan` などで使います。
 - 突き合わせ試験と合成ベンチ（やねうら王なしでビルドできます）: `CXX=clang++ test/stress_candidate.sh src/petad_fast_solver.h`、`CXX=clang++ test/eval_candidates.sh`。食い違いやビルドの失敗があると、終了コード 1 を返します。
 
@@ -239,9 +240,9 @@ scripts\validate_full.cmd --snapshot C:\input\new.ybb --previous C:\input\old.yb
 | 項目 | 状態 |
 |---|---|
 | 本番 | 2026-12-13 に本番機で認定した Checked（版 `2026.12.12-checked2`）が、本番機で稼働しています。24,812,661 局面、必須の検査 147 件すべて合格（[記録](docs/reports/windows-20261213.md)） |
-| このリポジトリのソース | 本番の版の後で、異常時の動作の修正と公開のための整理をしたものです（版 `2026.12.13-checked3`）。2026-12-13 に、コミット `eac2268` を開発機で新しく clone してビルドし、全量検証で認定しました。24,812,661 局面、必須の検査 148 件すべて合格（[記録](docs/reports/windows-20261213-checked3.md)）。その後に変えたのは資料だけです。この版は、本番機にはまだ入れていません |
+| このリポジトリのソース | 本番の版の後で、異常時の動作の修正と公開のための整理をしたものです（版 `2026.12.13-checked3`）。2026-12-13 に、コミット `eac2268` を開発機で新しく clone してビルドし、全量検証で認定しました。24,812,661 局面、必須の検査 148 件すべて合格（[記録](docs/reports/windows-20261213-checked3.md)）。認定の後に petad 本体（`src/`）の変更はありません。変えたのは、資料、BookMinerCpp 用の補助スクリプト、試験スクリプトの作業フォルダーの扱いです。この版は、本番機にはまだ入れていません |
 | Fast 単独での運用 | 未移行。Checked の照合記録が[基準](docs/checked-solver.md)（§11）を満たすまで移行しません。自動では切り替わりません |
-| Linux での試験 | 小規模 E2E、結合試験、検証スクリプトの試験を、このリポジトリのソースで実行して通ることを確かめています |
+| Linux での試験 | 小規模 E2E、結合試験、検証スクリプトの試験を、このリポジトリのソースで実行して通ることを確かめています。その後、結合試験と検証スクリプトの試験の作業フォルダーの扱いを変えました（変えた部分だけを Windows で確かめ、Linux で全体を通し直してはいません） |
 
 **Windows で未確認のもの**（公開版のソースでは、まだ Windows で実行していません）:
 

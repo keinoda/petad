@@ -141,6 +141,8 @@ test/stress_candidate.sh、.gitignore、.gitattributes）、build_dev.sh での 
 Linux 上の試験（小規模 E2E、test/integration/run_tests.py、test/integration/test_validate.py）は、これらの変更の後で実行して確かめた。
 Windows では、2026-12-13 に開発機で、変更後のソースとスクリプトを使ってビルド、小規模 E2E、全量検証を行った
 （docs/reports/windows-20261213-checked3.md。まだ確かめていないものは README の「状態」）。
+この後、scripts/bookminer_petad.py（BookMinerCpp 用の補助スクリプト）を加え、run_tests.py と test_validate.py を、
+自分で作ったものでないフォルダーを消さないように直した。`src/` と `solver/upstream/` は変えていない。
 
 ## ライセンス
 

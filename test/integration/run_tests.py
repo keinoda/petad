@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """petad の結合試験（Linux 上。mingw 版は wine 経由）。
-注意: 始めるときに作業フォルダの WORK/<variant>/ を丸ごと消す（rmtree）。--work には、消えて困るものの無い専用の場所を指定すること。
+注意: 始めるときに、作業フォルダの中の前回の結果（<variant>/）を消す。--work に指定できるのは、新しい場所か、空のフォルダか、
+前にこの試験が使ったフォルダ（印の .petad_run_tests がある）だけ。それ以外なら、何も消さずに止まる。
 
 本番のデータ・本番の exe には触れない。入力は test/tools/ybb_gen が作る合成 snapshot、
 正解は同じ入力を upstream の makebook peta_shock（oracle）に解かせた出力の SHA-256。
@@ -70,12 +71,23 @@ class Skip(Exception):
     pass
 
 
+def claim_work(work):
+    """この試験は作業フォルダの中を消すので、自分で作ったフォルダであることを確かめる（印が無く、空でもなければ止まる）。"""
+    mark = work / ".petad_run_tests"
+    if work.is_dir() and not mark.is_file() and any(work.iterdir()):
+        print(f"--work {work} には、この試験が作ったのではないものがある。何も消さずに止める。新しい場所か、空のフォルダを指定すること。")
+        raise SystemExit(2)
+    work.mkdir(parents=True, exist_ok=True)
+    mark.touch()
+
+
 class Ctx:
     def __init__(self, a):
         self.bin = Path(a.bin).resolve()
         self.work = Path(a.work).resolve()
         self.variant = a.variant
         self.run = self.work / a.variant
+        claim_work(self.work)
         shutil.rmtree(self.run, ignore_errors=True)
         (self.run / "out").mkdir(parents=True)
         (self.run / "stderr").mkdir()

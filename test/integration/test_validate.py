@@ -7,7 +7,8 @@
   python3 test/integration/test_validate.py --linux-work WORK --work DIR [--only name,name] [--jobs N]
 
   --linux-work  test/linux/build_linux.sh WORK release を済ませた作業フォルダ
-  --work        この試験の作業フォルダ。注意: 始めるときに丸ごと消す（rmtree）。消えて困るものの無い専用の場所を指定すること。
+  --work        この下に、実行のたびに新しい作業フォルダ（run-…）を作る。全部期待どおりなら、作ったものだけを消す（失敗があれば残す）。
+                もとからあるファイルやフォルダは消さない。
 git clone した作業コピーで動かすこと（検証スクリプトが git の commit と状態を確かめるので、.git の無いソースの写しでは始めない）。
 git に未コミットの変更がある間は、正しい候補でも「認定しない（終了コード 3）」になる（それが正しい動作）。
 """
@@ -19,6 +20,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -73,12 +75,11 @@ def main():
         if not (lw / "bin" / need).is_file():
             print(f"{lw / 'bin' / need} が無い。先に test/linux/build_linux.sh {a.linux_work} release を済ませること。")
             return 2
-    work = Path(a.work).resolve()
-    if work == REPO or work in REPO.parents or work == lw:
-        print(f"--work {work} は丸ごと消すので、リポジトリや --linux-work そのもの・その親は指定できない。")
-        return 2
-    shutil.rmtree(work, ignore_errors=True)
-    (work / "backup").mkdir(parents=True)
+    parent = Path(a.work).resolve()
+    parent.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix="run-", dir=parent))
+    print(f"作業フォルダ: {work}", flush=True)
+    (work / "backup").mkdir()
     only = [x for x in a.only.split(",") if x]
 
     # 入力: 連続する2世代（名前は本番の backup と同じ形）。
@@ -225,7 +226,11 @@ chmod +x "$1"
     print(f"{'PASS' if untouched else 'FAIL'}  input snapshots were not modified and nothing was added to the backup folder")
     failed = [r for r in results if not r[1]] + ([] if untouched else [("inputs", False, [])])
     print(f"\n{len(results) - len([r for r in results if not r[1]])}/{len(results)} scenarios behaved as expected" + ("（git が dirty なので、正しい候補は『認定しない（3）』が期待値）" if dirty else ""))
-    return 1 if failed else 0
+    if failed:
+        print(f"作業フォルダを残した: {work}")
+        return 1
+    shutil.rmtree(work, ignore_errors=True)
+    return 0
 
 
 if __name__ == "__main__":
