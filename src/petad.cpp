@@ -16,7 +16,7 @@
 //
 // コマンド(stdinに1行1コマンド、結果は1行JSON):
 //   threads N | load PATH | apply PATH | solve | write PATH | verify-graph | check-retro | stats | quit
-//   solver ref|safe|fast|checked(solve の方式。既定はビルド時に決める) | solve-compare(ref とも解いて一致を確かめる)
+//   solver ref|safe|fast|checked|incremental(solve の方式。既定はビルド時に決める) | solve-compare(ref とも解いて一致を確かめる)
 //   version | config | fast-timeout SECONDS | fast-memory-limit MB|auto | solve-budget SECONDS|default | fast-check reset
 //
 // checked 方式: reference で解いた結果だけを書き出しに使う。そのあと高速版を別プロセスで走らせ(src/fast_check.h)、
@@ -32,6 +32,7 @@
 #include "misc.h"
 #include "book/peta_shock_solver.h"
 #include "solve_pipeline.h"
+#include "incremental_solver.h"
 // 高速版 solver。既定は src/petad_fast_solver.h。試験では PETAD_FAST_SOLVER で別の候補に差し替えられる。
 #ifndef PETAD_FAST_SOLVER
 #define PETAD_FAST_SOLVER "petad_fast_solver.h"
@@ -60,6 +61,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace YaneuraOu::Zobrist {
@@ -271,6 +273,13 @@ struct Solution {
 
 static State st;
 static Solution sol;
+// 直前の解と、apply が付け替えた番号。次の solve だけに渡し、write からは参照しない。
+struct PendingSolve {
+	Solution previous;
+	vector<Index> old_of;
+};
+static PendingSolve g_pending;
+static void check_solution(const string& action);
 static u64 g_generation_counter = 0;
 // 直前の load / apply が失敗したら理由を入れる。空でない間は solve を受け付けない
 // (apply が失敗すると state は前の snapshot のまま残る。それを新しい snapshot の結果として解いて書き出さないため)。
@@ -494,6 +503,7 @@ static string cmd_load(const string& path) {
 	// 旧stateとsolve結果を先に捨てる(失敗後に旧世代を書き出さない・旧stateを抱えたまま全量を作らない)。
 	st = State();
 	sol = Solution();
+	g_pending = {};
 	State s;
 	s.source = path;
 	{
@@ -542,11 +552,17 @@ static string cmd_load(const string& path) {
 }
 
 // 完成snapshotを受け取り、旧stateとの差分だけを作り直す。旧stateは成功するまで変更しない。
-static string cmd_apply(const string& path) {
+static string cmd_apply(const string& path, bool incremental) {
+	double t0 = seconds();
+	g_pending = {};
+	Solution previous;
+	if (incremental && sol.valid && sol.solver == "incremental") {
+		check_solution("reuse");
+		previous = std::move(sol);
+	}
 	sol = Solution(); // 失敗しても前の世代のsolve結果を残さない
 	if (!st.n) throw std::runtime_error("apply requires a loaded state");
 	if (!st.sorted) throw std::runtime_error("apply requires the loaded snapshot to be strictly sorted; use load");
-	double t0 = seconds();
 	YbbFile f(path);
 	if (!f.n) throw std::runtime_error("snapshot has no positions");
 	if (!f.strictly_sorted()) throw std::runtime_error("apply requires a strictly sorted snapshot; use load");
@@ -668,6 +684,10 @@ static string cmd_apply(const string& path) {
 	s.generation = ++g_generation_counter;
 	s.applies_since_load = st.applies_since_load + 1;
 	st = std::move(s);
+	if (previous.valid) {
+		for (Index p : dirty) old_of[p] = NONE;
+		g_pending = {std::move(previous), std::move(old_of)};
+	}
 	std::ostringstream r;
 	r << "{\"ok\":true,\"cmd\":\"apply\",\"positions\":" << st.n << ",\"added\":" << added.size() << ",\"deleted\":" << deleted.size()
 	  << ",\"modified\":" << modified << ",\"reconverted\":" << dirty.size() << ",\"graph_moves\":" << st.g.size()
@@ -689,20 +709,28 @@ static petad::GraphData graph_data(const State& s) {
 //   checked: ref で解いて、書き出しには ref の結果だけを使う。そのあと高速版を別プロセスで走らせて全要素を突き合わせ、
 //            結果を応答の fast_check と世代ごとの記録に残す。高速版の食い違い・失敗・異常終了・時間切れは solve の失敗にしない
 //            (ref の結果はそのまま書き出せる)。ref が失敗したら solve は失敗し、何も書き出せない。
-enum class SolveMode { Ref, Safe, Fast, Checked };
+//   incremental: apply 前の解があれば、変更にも循環にも到達しない部分の解を再利用し、残りを Fast で解く（実験用）。
+enum class SolveMode { Ref, Safe, Fast, Checked, Incremental };
 #ifndef PETAD_DEFAULT_SOLVER
 #define PETAD_DEFAULT_SOLVER Ref
 #endif
 static SolveMode g_solve_mode = SolveMode::PETAD_DEFAULT_SOLVER;
 static const char* mode_name(SolveMode m) {
+	if (m == SolveMode::Incremental) return "incremental";
 	return m == SolveMode::Ref ? "ref" : m == SolveMode::Safe ? "safe" : m == SolveMode::Fast ? "fast" : "checked";
 }
 
-static void run_solve(SolveMode mode, const petad::PetaGraph& graph, petad::SolveOutput& out) {
+static petad::OutputArrays solution_arrays(const Solution& s);
+static void run_solve(SolveMode mode, const petad::PetaGraph& graph, petad::SolveOutput& out,
+                      const PendingSolve& pending, petad::IncrementalStats& stats) {
 	switch (mode) {
 	case SolveMode::Ref: case SolveMode::Checked: petad::solve_reference<Book::PetaRetrograde::Solver>(graph, out); return;
 	case SolveMode::Safe: petad::solve_safe<Book::PetaRetrograde::Solver>(graph, out); return;
 	case SolveMode::Fast: petad_fast::solve(graph, out); return;
+	case SolveMode::Incremental:
+		petad::solve_incremental(graph, pending.old_of, solution_arrays(pending.previous), out, stats,
+			[](const petad::PetaGraph& g, petad::SolveOutput& o) { petad_fast::solve(g, o); });
+		return;
 	}
 }
 
@@ -1048,6 +1076,8 @@ static void record_ref_failure(u64 graph_fp, u64 internal_edges, const string& e
 // compare なら ref でも解き、成否・エラー文・出力配列が一致することを確かめる(検証用)。
 static string cmd_solve(bool compare) {
 	sol = Solution(); // 失敗したら、前の結果を書き出せないようにする
+	auto pending = std::exchange(g_pending, PendingSolve{});
+	petad::IncrementalStats stats;
 	if (!st.n) throw std::runtime_error("solve requires a loaded state");
 	if (!g_state_blocked.empty())
 		throw std::runtime_error("solve refused: " + g_state_blocked + "; the state is still the previous snapshot (" + st.source + "). apply or load a snapshot successfully first");
@@ -1063,9 +1093,10 @@ static string cmd_solve(bool compare) {
 		petad::PetaGraph graph(gd);
 		t_graph = seconds();
 		internal_edges = graph.predecessors.size();
-		try { run_solve(mode, graph, out); }
+		try { run_solve(mode, graph, out, pending, stats); }
 		catch (const std::exception& e) { error = e.what(); if (error.empty()) error = "solver failed"; }
 		catch (...) { error = "unknown exception in solver"; }
+		pending = {};
 		if (g_cfg.test_hooks && g_cfg.test_ref_fault && error.empty()) { out = petad::SolveOutput(); error = "injected solver failure (test hook)"; }
 		if (mode == SolveMode::Checked) {
 			if (!error.empty()) {
@@ -1109,7 +1140,11 @@ static string cmd_solve(bool compare) {
 	  << ",\"saturated_nodes\":" << n - out.finite_depth_nodes << ",\"graph_s\":" << t_graph - t0 << ",\"values_s\":" << out.values_s
 	  << ",\"policy_s\":" << out.policy_s << ",\"ties_s\":" << out.ties_s << ",\"timings\":{";
 	for (size_t i = 0; i < out.timings.size(); ++i) r << (i ? "," : "") << "\"" << out.timings[i].first << "\":" << out.timings[i].second;
-	r << "}" << compared << ",\"positions\":" << n << ",\"graph_moves\":" << st.g.size() << ",\"internal_moves\":" << internal_edges
+	r << "}" << compared;
+	if (mode == SolveMode::Incremental)
+		r << ",\"incremental\":{\"affected_positions\":" << stats.affected << ",\"boundary_positions\":" << stats.boundary
+		  << ",\"reused_positions\":" << stats.reused << ",\"select_s\":" << stats.select_s << "}";
+	r << ",\"positions\":" << n << ",\"graph_moves\":" << st.g.size() << ",\"internal_moves\":" << internal_edges
 	  << ",\"generation\":" << st.generation << ",\"graph_fingerprint\":\"" << petad::hex64(graph_fp) << "\",\"output_fingerprint\":\"" << petad::hex64(sol.output_fingerprint)
 	  << "\",\"total_s\":" << seconds() - t0 << "," << memory_json() << "}";
 	return r.str();
@@ -1136,11 +1171,11 @@ static void output_moves(Index index, vector<OutMove>& result) {
 	});
 }
 
-// 書き出す前に、solve の結果がいまの state のものであり、solve の後で変わっていないことを確かめる。
+// 書き出しや再利用の前に、solve の結果がいまの state のものであり、solve の後で変わっていないことを確かめる。
 // 1つでも合わなければ結果を捨てて失敗させる(古い世代・壊れた結果を書き出さない)。
-static void check_solution_before_write() {
-	if (!sol.valid) throw std::runtime_error("write requires solve");
-	auto reject = [&](const string& why) { sol = Solution(); throw std::runtime_error("refusing to write: " + why + "; solve again"); };
+static void check_solution(const string& action) {
+	if (!sol.valid) throw std::runtime_error(action + " requires solve");
+	auto reject = [&](const string& why) { sol = Solution(); throw std::runtime_error("refusing to " + action + ": " + why + "; solve again"); };
 	if (!st.n) reject("no state is loaded");
 	if (sol.generation != st.generation) reject("the solve result belongs to another generation");
 	if (sol.selected.size() != st.n || sol.keep_ties.size() != st.n || sol.vd_value.size() != st.n || sol.vd_depth.size() != st.n) reject("the solve result has an unexpected size");
@@ -1155,7 +1190,7 @@ static void check_solution_before_write() {
 
 static string cmd_write(const string& path) {
 	double t0 = seconds();
-	check_solution_before_write();
+	check_solution("write");
 	if (path.empty()) throw std::runtime_error("write requires a path");
 	if (std::filesystem::exists(path)) throw std::runtime_error("output already exists: " + path);
 	const string tmp = path + ".tmp";
@@ -1520,9 +1555,9 @@ int main(int argc, char** argv) {
 			}
 			else if (cmd == "load" || cmd == "apply") {
 				// 失敗したら、成功するまで solve を止める(理由は g_state_blocked の説明)。
-				try { out = cmd == "load" ? cmd_load(arg) : cmd_apply(arg); g_state_blocked.clear(); }
-				catch (const std::exception& e) { sol = Solution(); g_state_blocked = "the last " + cmd + " failed (" + string(e.what()).substr(0, 200) + ")"; throw; }
-				catch (...) { sol = Solution(); g_state_blocked = "the last " + cmd + " failed"; throw; }
+				try { out = cmd == "load" ? cmd_load(arg) : cmd_apply(arg, g_solve_mode == SolveMode::Incremental); g_state_blocked.clear(); }
+				catch (const std::exception& e) { sol = Solution(); g_pending = {}; g_state_blocked = "the last " + cmd + " failed (" + string(e.what()).substr(0, 200) + ")"; throw; }
+				catch (...) { sol = Solution(); g_pending = {}; g_state_blocked = "the last " + cmd + " failed"; throw; }
 			}
 			else if (cmd == "solve") out = cmd_solve(false);
 			else if (cmd == "solve-compare") out = cmd_solve(true);
@@ -1531,7 +1566,9 @@ int main(int argc, char** argv) {
 				else if (arg == "safe") g_solve_mode = SolveMode::Safe;
 				else if (arg == "fast") g_solve_mode = SolveMode::Fast;
 				else if (arg == "checked") g_solve_mode = SolveMode::Checked;
-				else throw std::runtime_error("solver must be ref, safe, fast or checked");
+				else if (arg == "incremental") g_solve_mode = SolveMode::Incremental;
+				else throw std::runtime_error("solver must be ref, safe, fast, checked or incremental");
+				if (g_solve_mode != SolveMode::Incremental) g_pending = {};
 				out = string("{\"ok\":true,\"cmd\":\"solver\",\"solver\":\"") + mode_name(g_solve_mode) + "\"}";
 			}
 			else if (cmd == "write") out = cmd_write(arg);

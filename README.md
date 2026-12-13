@@ -60,6 +60,7 @@ printf 'load %s\nsolve\nwrite %s\nquit\n' "$WORK/a.ybb" "$WORK/out.ybb" | "$WORK
 | Checked | Ref | Fast を子プロセスで実行し、全局面の出力4配列を照合して記録する |
 | Fast | 高速版 | 単独での性能評価。自動移行なし |
 | safe | Ref から、必ず成功する検査を1回省いたもの | 試験用。`solver safe` 命令でだけ選べる |
+| [incremental](docs/incremental-solve.md) | 前回の結果を一部再利用し、残りを Fast で計算 | 試験用。`solver incremental` を指定してから、同じプロセスで `apply` と `solve` を繰り返す |
 
 起動時の方式はビルド時に決めます（`DEFAULT_SOLVER=Ref|Fast|Checked`）。応答の JSON では小文字（`"solver":"checked"`）で表します。
 
@@ -79,7 +80,7 @@ petad は標準入力から1行1命令を受け取り、命令ごとに1行の J
 | `stats` | 局面数・世代・メモリなどの状態 |
 | `quit` | 終了する（応答はありません） |
 
-- ほかの命令: `verify-graph`・`check-retro`（差分で作ったグラフの検査）、`solver ref|safe|fast|checked`（方式の切り替え）、`solve-compare`（Ref とも解いて一致を確かめる）、`version`、`config`、`fast-timeout`、`fast-memory-limit`、`solve-budget`、`fast-check reset`。
+- ほかの命令: `verify-graph`・`check-retro`（差分で作ったグラフの検査）、`solver ref|safe|fast|checked|incremental`（方式の切り替え）、`solve-compare`（Ref とも解いて一致を確かめる）、`version`、`config`、`fast-timeout`、`fast-memory-limit`、`solve-budget`、`fast-check reset`。
 - 起動時の引数（常駐せずに終わる）: `--version`、`--fingerprint FILE`、`--replay-graph FILE`。
 - `write` は `PATH.tmp` に書いてから改名します。残っていた `PATH.tmp` は置き換えるので、複数の petad から同じ `PATH` へ同時に書き出さないでください。
 - `load`・`apply` が失敗した後は、次の `load`・`apply` が成功するまで `solve` を拒否します。

@@ -15,6 +15,7 @@
   1. ybb.py の局面の符号化が、やねうら王の sfen_pack と同じ結果になること（fixture の ybb_sha256）。
   2. fixtures/small.txt の組ごとに、a を load → 4つの方式（ref / safe / fast / checked）で solve して write、
      b を apply（応答の added などが想定どおりか）→ verify-graph → write、a へ戻す apply → write。
+     incremental でも a → b → a を解き、毎回 Ref の全出力配列と oracle の出力ファイルに照らす。
   3. 生成した定跡（循環・連続王手・合流・飽和する局面を含む）で同じことをする。差分は tools/make_variant.py で作る
      （削除と変更あり）。加えて、追加だけの差分を2回続ける経路（本番と同じ向き）、1手6バイトの入力、
      出力を入力に戻した場合。
@@ -236,7 +237,7 @@ class Tester:
         return r
 
     def solve(self, d, name, mode, what):
-        """方式を指定して解く。fast と safe は ref とも突き合わせる（solve-compare）。"""
+        """方式を指定して解く。fast・safe・incremental は ref とも突き合わせる（solve-compare）。"""
         self.ok(d.cmd("solver " + mode), f"{name}: solver {mode}")
         r = d.cmd("solve" if mode in ("ref", "checked") else "solve-compare")
         if not self.ok(r, f"{name}: solve {mode}（{what}）"):
@@ -244,7 +245,7 @@ class Tester:
         self.check(r.get("solver") == mode and r.get("source") == d.source, f"{name}: solve の solver と source（{mode}、{what}）", json.dumps(r)[:300])
         if mode == "checked":
             self.check(r.get("fast_check", {}).get("identical") is True, f"{name}: checked で fast が ref と一致（{what}）", json.dumps(r.get("fast_check"))[:600])
-        if mode in ("fast", "safe"):
+        if mode in ("fast", "safe", "incremental"):
             self.check(r.get("compared_with_ref") is True, f"{name}: {mode} を ref と突き合わせた（{what}）")
         return r
 
@@ -281,6 +282,21 @@ class Tester:
         self.apply(d, name, fa, "b→a", back)
         self.solve(d, name, "ref", "b→a")
         self.write(d, name, "b→a、ref", a)
+
+        first = self.solve(d, name, "incremental", "初回")
+        self.check(first.get("incremental", {}).get("reused_positions") == 0, f"{name}: 初回は全量")
+        for path, data, step in ((fb, b, "a→b"), (fa, a, "b→a")):
+            self.apply(d, name, path, step)
+            self.refused(d.cmd("write " + self.pp(self.work / "stale.ybb")), "前の解の書き出し", "write requires solve")
+            r = self.solve(d, name, "incremental", step)
+            stats = r.get("incremental", {})
+            counts = [stats.get(k, -1) for k in ("affected_positions", "boundary_positions", "reused_positions")]
+            self.check(min(counts) >= 0 and sum(counts) == r.get("positions"), f"{name}: 再計算と再利用の合計", str(stats))
+            if name == "no-change":
+                self.check(counts == [0, 0, 2], "変化のない非循環部分をすべて再利用", str(stats))
+            if name == "depth-change" and step == "a→b":
+                self.check(counts == [3, 0, 0], "値が同じでも孫を追加したら祖先の深さも更新", str(stats))
+            self.write(d, name, step + "、incremental", data)
 
     def single(self, d, name, data):
         """起動時の既定の方式と1スレッドで、load → solve → write。そのあと fast でも。"""
@@ -437,6 +453,24 @@ class Tester:
         self.refused(d.cmd("write " + self.pp(self.work / "no-such-dir" / "out.ybb")), "無いフォルダーへの write", "cannot create")
         self.write(d, "s2", "拒否のあとの write", s2)
         self.check(not list(self.work.glob("*.tmp")), ".tmp が残っていない", str(list(self.work.glob("*.tmp"))))
+        self.end()
+
+        self.begin("失敗の経路: incremental の旧世代の破棄")
+        self.solve(d, "s2", "incremental", "初回")
+        for label in ("連続 apply", "方式切り替え", "load", "apply 失敗"):
+            self.apply(d, "s2", f2, label)
+            if label == "方式切り替え":
+                self.ok(d.cmd("solver ref"), label)
+            elif label == "load":
+                self.load(d, "s2", f2, s2)
+            else:
+                if label == "apply 失敗":
+                    self.refused(d.cmd("apply " + self.pp(self.work / "missing.ybb")), label, "cannot open")
+                    self.refused(d.cmd("solve"), label, "solve refused")
+                self.apply(d, "s2", f2, label)
+            r = self.solve(d, "s2", "incremental", label)
+            self.check(r.get("incremental", {}).get("reused_positions") == 0, f"{label} 後は全量", str(r))
+        self.ok(d.cmd("solver fast"), "方式を戻す")
         self.end()
 
         self.begin("失敗の経路: load の失敗（state は空になる）")

@@ -10,6 +10,8 @@
 /build.sh text eol=lf
 /scripts/*.sh text eol=lf
 /docs/fast-solver.md text eol=lf
+/docs/incremental-solve.md text eol=lf
+/src/incremental_solver.h text eol=lf
 /src/solve_pipeline.h text eol=lf
 /src/petad.cpp text eol=lf
 /src/build_info.h text eol=lf

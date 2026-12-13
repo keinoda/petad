@@ -7,9 +7,11 @@
 //   random（既定）: 王手循環・同点・詰み値・千日手・手のない局面などを偏らせて出す。
 //   edge          : random に、範囲外の leaf 値・同じ子への重複手・自己ループの多発を足したもの。
 //   chain         : 1万局面前後の一本道（depth 9999 の飽和）と、その先の循環・脇道。max_positions は無視する。
+//   incremental   : 世代の対を作り、更新後の全量 Ref と差分 solve を突き合わせる。
 //
 #include "peta_shock_solver.h"
 #include "solve_pipeline.h"
+#include "incremental_solver.h"
 // 高速版は既定で本番と同じ src/petad_fast_solver.h。候補の比較では PETAD_HAVE_FAST か PETAD_FAST_SOLVER で差し替える。
 #if defined(PETAD_HAVE_FAST)
 #include "petad_fast_selected.h" // build/fast_<名前>/ に生成した、候補ヘッダーを include するだけのファイル
@@ -211,6 +213,86 @@ bool signed_depth_fallback(const petad::PetaGraph& g) {
 	return !s.certify();
 }
 
+int incremental_diff(Rng& rng, long long cases, int max_positions) {
+	using petad::NONE;
+	auto ref = [](const petad::PetaGraph& g, petad::SolveOutput& out) {
+		petad::solve_reference<YaneuraOu::Book::PetaRetrograde::Solver>(g, out);
+	};
+	auto fast = [](const petad::PetaGraph& g, petad::SolveOutput& out) { petad_fast::solve(g, out); };
+	long long partial = 0, rejected = 0;
+	auto check = [&](const Case& a, const Case& b, const std::vector<Index>& old, long long id) {
+		const Result prev = run(fast, petad::PetaGraph(a.data()));
+		if (!prev.error.empty()) throw std::runtime_error("invalid initial graph: " + prev.error);
+		const petad::PetaGraph graph(b.data());
+		const Result full = run(ref, graph);
+		petad::IncrementalStats stats;
+		const Result part = run([&](const petad::PetaGraph& g, petad::SolveOutput& out) {
+			petad::solve_incremental(g, old, petad::output_arrays(prev.out), out, stats, fast);
+		}, graph);
+		std::string why = differs(full, part);
+		if (why.empty() && full.error.empty()) {
+			if (full.out.finite_depth_nodes != part.out.finite_depth_nodes ||
+			    full.out.restricted_positions != part.out.restricted_positions) why = "depth or tie counts";
+			if (id == -2 && (prev.out.selected[7] != 0 || part.out.selected[9] != 1 ||
+			    stats.boundary != 1 || stats.reused != 1)) why = "check cycle order or boundary";
+			if (id == -1 && (stats.reused != 10001 || part.out.finite_depth_nodes != 10000)) why = "depth saturation";
+		}
+		if (!why.empty()) {
+			const auto name = "solver_diff_fail_incremental_" + std::to_string(id);
+			dump(a, name + "_a.txt", why);
+			dump(b, name + "_b.txt", why);
+			std::printf("MISMATCH incremental case %lld: %s\n", id, why.c_str());
+			return false;
+		}
+		partial += stats.reused > 0 && stats.reused < graph.positions();
+		rejected += !full.error.empty();
+		return true;
+	};
+
+	// docs/analysis/fable-r2-synthesis.md §2.6 の反例。Q に劣る手を足し、その子だけは省けるようにする。
+	// 先頭に王手循環を足すと、W1・W2 の値が不変でも V の選択手が入れ替わる。
+	auto to = [](Index q) { return GMove::internal(1, q); };
+	auto leaf = [](int16_t v) { return GMove::leaf_move(1, v); };
+	const Case a{{0,1,2,4,5,6,7,9,11,12},
+		{to(1),to(0),leaf(32000),to(8),to(0),to(0),to(3),to(2),to(4),to(5),to(6),leaf(0)}, {0,1,0,0,0,0,0,0,0}};
+	const Case b{{0,1,2,3,4,6,7,9,10,12,14,15},
+		{to(1),to(0),to(3),to(2),leaf(32000),to(10),to(2),to(0),to(2),to(5),to(4),to(6),to(7),to(8),leaf(0)},
+		{0,1,0,1,0,0,0,0,0,0,0}};
+	if (!check(a, b, {NONE,NONE,0,1,2,3,NONE,5,6,7,8}, -2)) return 1;
+
+	// 独立な長い一本道を再利用する。depth と vd_depth で飽和し始める位置が1つずれる。
+	Case chain{{0}, {}, {}};
+	std::vector<Index> identity;
+	for (Index p = 0; p <= 10000; ++p) {
+		chain.g.push_back(p ? to(p - 1) : leaf(0));
+		chain.checked.push_back(0); chain.off.push_back(chain.g.size()); identity.push_back(p);
+	}
+	Case extra = chain;
+	extra.g.push_back(leaf(1)); extra.checked.push_back(0); extra.off.push_back(extra.g.size()); identity.push_back(NONE);
+	if (!check(chain, extra, identity, -1)) return 1;
+
+	for (long long k = 0; k < cases; ++k) {
+		// 更新後を先に作る。後退辺・不正な行とランダムな行を leaf に戻して、必ず解ける旧世代を作る。
+		const Case next = make_random(rng, max_positions, true);
+		Case prev{{0}, {}, next.checked};
+		std::vector<Index> old;
+		for (Index p = 0; p < next.checked.size(); ++p) {
+			bool dirty = next.off[p] == next.off[p + 1] || rng.chance(0.2);
+			for (auto t = next.off[p]; t < next.off[p + 1]; ++t) {
+				const auto& m = next.g[t];
+				dirty |= m.leaf ? (m.value() < -32000 || m.value() > 32000) : m.data <= p;
+			}
+			if (dirty) prev.g.push_back(leaf(int16_t(rng.uni(-2, 2))));
+			else prev.g.insert(prev.g.end(), next.g.begin() + next.off[p], next.g.begin() + next.off[p + 1]);
+			prev.off.push_back(prev.g.size());
+			old.push_back(dirty ? NONE : p);
+		}
+		if (!check(prev, next, old, k)) return 1;
+	}
+	std::printf("[incremental] %lld pairs (partial %lld, rejected %lld) -> all identical\n", cases + 2, partial, rejected);
+	return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -218,8 +300,9 @@ int main(int argc, char** argv) {
 	const unsigned long long seed = argc > 2 ? std::strtoull(argv[2], nullptr, 10) : 1;
 	const int max_positions = argc > 3 ? std::atoi(argv[3]) : 40;
 	const std::string shape = argc > 4 ? argv[4] : "random";
-	if (shape != "random" && shape != "edge" && shape != "chain") { std::printf("unknown shape %s\n", shape.c_str()); return 2; }
 	Rng rng{std::mt19937_64(seed)};
+	if (shape == "incremental") return incremental_diff(rng, cases, max_positions);
+	if (shape != "random" && shape != "edge" && shape != "chain") { std::printf("unknown shape %s\n", shape.c_str()); return 2; }
 	struct Variant { const char* name; std::function<void(const petad::PetaGraph&, petad::SolveOutput&)> f; };
 	std::vector<Variant> variants = {
 		{"safe", [](const petad::PetaGraph& g, petad::SolveOutput& o) { petad::solve_safe<YaneuraOu::Book::PetaRetrograde::Solver>(g, o); }},
