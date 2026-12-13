@@ -65,10 +65,11 @@ petad 全体（`src/petad.cpp` を clang++ で mingw 向けにビルドし、win
 
 ## Windows 実機での追加検証（2026-12-13）
 
-認定の対象は、開発用リポジトリの commit ec88397（版 2026.12.12-checked2）からビルドした Checked の実行ファイルだけである。MSYS2 clang 22.1.8、LTO 有効。
+本番機での認定の対象は、開発用リポジトリの commit ec88397（版 2026.12.12-checked2）からビルドした Checked の実行ファイルだけである。MSYS2 clang 22.1.8、LTO 有効。
 24,812,661 局面で、全量・差分・異常時の出力が oracle と一致した。[実測と適用範囲](reports/windows-20261213.md)。
 
 その後の変更（版 2026.12.13-checked3）では、`src/petad_fast_solver.h` と、Fast の識別子の材料である `src/solve_pipeline.h`・`src/output_compare.h` は変えていない。
+この版も、同じ日に開発機で全量検証を通し、認定した。[実測と適用範囲](reports/windows-20261213-checked3.md)。
 
 ## 引き続き未確認の経路
 

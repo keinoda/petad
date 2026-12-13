@@ -4,7 +4,7 @@ petad は、将棋の定跡（やねうら王の YBB 形式）をメモリに保
 
 やねうら王の `makebook peta_shock` は、実行のたびに定跡全体を読み込んでグラフを作り直します。petad は常駐してグラフを持ち続け、新しい snapshot との差分だけを反映します。正しさの基準は、**同じ入力に対するやねうら王の `makebook peta_shock` の出力とバイト単位で一致すること**です。
 
-- 約2,481万局面の実際の定跡で、Checked の solve は約155秒でした（2026-12-13、Windows 実機。[記録](docs/reports/windows-20261213.md)）。
+- 約2,481万局面の実際の定跡で、Checked の solve は本番機で約155秒、開発機で約112秒でした（2026-12-13、どちらも Windows。[本番機の記録](docs/reports/windows-20261213.md)、[開発機の記録](docs/reports/windows-20261213-checked3.md)）。
 - 解く部分（solver）は、やねうら王の solver を改変せずに使う **Ref** と、同じ結果を返すように書いた別実装の **Fast** を持ちます。
 - 本番用の構成は **Checked** です。Ref の結果だけを書き出し、Fast を別プロセスで走らせて全局面の結果を照合し、記録を残します。Fast に何が起きても、書き出す結果と常駐プロセスには影響しません。
 
@@ -108,7 +108,7 @@ Windows 用の exe のコード経路を Linux で確かめるには、[test/e2e
 
 ### Windows（MSYS2 MinGW64）
 
-MSYS2 の MINGW64 シェルで作業します。必要なもの: MSYS2 のパッケージ（clang、lld、make、git）と、Windows 版の Python 3（`py` ランチャー）。
+MSYS2 の MINGW64 シェルをスタートメニューから開いて作業します（Git Bash から MSYS2 の bash を起動すると、環境変数 `OS` が渡らず、やねうら王が Linux 用の設定でビルドされます）。必要なもの: MSYS2 のパッケージ（clang、lld、make、git）と、Windows 版の Python 3（`py` ランチャー）。
 
 ```bash
 pacman -S --needed mingw-w64-x86_64-clang mingw-w64-x86_64-lld make git
@@ -123,14 +123,21 @@ make -C "$YOSC/upstream/YaneuraOu/source" -j"$(nproc)" normal YANEURAOU_EDITION=
 
 # petad のリポジトリの直下で
 bash build.sh
-py -3 test/e2e/run.py --petad build/petad_checked.exe
+```
+
+小規模 E2E は、Windows のシェル（PowerShell かコマンド プロンプト）で、petad のリポジトリの直下から実行します。
+
+```
+py -3 test\e2e\run.py --petad build\petad_checked.exe
 ```
 
 - `build.sh` は開発用の Checked を `build/petad_checked.exe` に作ります。本番の場所へは出力しません。
 - 別の方式は `DEFAULT_SOLVER=Ref bash build_dev.sh build/petad_ref.exe` のように、出力先を明示して作ります（直接呼ぶ場合の既定は Ref）。
 - `build_dev.sh` は、やねうら王の作業コピーが upstream.lock のコミットであること、solver のヘッダーが upstream.lock の値と同じであることを確かめてからビルドします。改行は CR を除いて比べるので、作業コピーの改行が CRLF でも LF でも通ります。`obj-material128` が無ければ、作り方を表示して止まります。
 - `obj-material128` には、`main.o` 以外のすべてのオブジェクトがリンクされます。別の条件でビルドしたオブジェクトを混ぜないでください。
-- 小規模 E2E は Windows 版の Python で実行します（MSYS2 の python は `/c/...` の形のパスを petad に渡してしまいます）。`--oracle PATH` を付けると、実際の oracle とも比べます。
+- 小規模 E2E は Windows 版の Python で実行します（MSYS2 の python は `/c/...` の形のパスを petad に渡してしまいます）。MINGW64 シェルは Windows の PATH を引き継がないので、Python の入れ方によっては `py` が見つかりません。`--oracle PATH` を付けると、実際の oracle とも比べます。
+
+上の `make` は、oracle を `$YOSC/upstream/YaneuraOu/YO-MATERIAL.exe` に作ります。全量検証の既定の場所とは違うので、全量検証では `--oracle` で指定してください。
 
 本番機では、`$YOSC` の下が次の配置になっています。全量検証の既定の場所は、この配置に合わせてあります。
 
@@ -145,6 +152,8 @@ $YOSC/runtime/gui/book/backup/                完成 snapshot（book_miner-<14�
 ## 全量検証と認定（Windows）
 
 本番機で、実際の定跡と oracle を使って、候補の実行ファイルそのものを検証します。採掘を保存して終了し、空きメモリが 12 GiB 以上あることを確かめてから実行します。作業フォルダーには、snapshot の10倍ほどの空きディスクが要ります。
+
+採掘していない別の機械でも実行できます。空きメモリの条件は `--min-free-gb` で変えられます（既定は 12）。約2,481万局面での実測の最大は、petad が 8.1 GiB、oracle が約 7.7 GiB でした。
 
 ```
 set YOSC=C:\path\to\work
@@ -165,9 +174,9 @@ scripts\validate_full.cmd
 - 候補を1つビルドし、そのファイル自体を検証します。先に小規模 E2E を実行し、失敗したら全量には進みません。
 - snapshot、oracle、本番の petad、bash、`YOSC` のどれかが見つからなければ、指定すべき引数を示して、始める前に止まります。
 - git の作業コピーに未コミットの変更があると始めません。
-- 結果は作業フォルダーの `report.md`・`report.json` と、`CERTIFIED.json` または `NOT_CERTIFIED.json` です。必須の検査（約150件。2026-12-13 の認定では147件）がすべて実行されて合格したときだけ `CERTIFIED.json` を出します。
+- 結果は作業フォルダーの `report.md`・`report.json` と、`CERTIFIED.json` または `NOT_CERTIFIED.json` です。必須の検査（約150件。2026-12-13 の認定では、本番機で147件、開発機で148件）がすべて実行されて合格したときだけ `CERTIFIED.json` を出します。
 - 終了コード: 0 = 認定、1 = 不合格あり、3 = 不合格は無いが検査を省略したので認定しない、2 = 始められなかった。
-- 所要時間は1時間半ほどです（2026-12-13 の実測は約97分）。
+- 所要時間は1時間から1時間半ほどです（2026-12-13 の実測は、本番機で約97分、開発機で約64分）。
 - スクリプトは検証までで、本番への配備はしません。入れ方と戻し方は [docs/checked-solver.md](docs/checked-solver.md) §10 にあります。
 - Python の場所は環境変数 `PY` で指定できます（既定は `py`）。
 
@@ -177,16 +186,15 @@ scripts\validate_full.cmd
 
 | 項目 | 状態 |
 |---|---|
-| 本番 | 2026-12-13 に Windows 実機で認定した Checked が、本番機で稼働しています。24,812,661 局面、必須の検査 147 件すべて合格（[記録](docs/reports/windows-20261213.md)） |
-| このリポジトリのソース | 認定の後で、異常時の動作の修正と公開のための整理をしました（版 `2026.12.13-checked3`）。認定を受けた実行ファイルとはソースが違うので、このリポジトリからビルドした実行ファイルは、改めて全量検証と認定が必要です（未実施） |
+| 本番 | 2026-12-13 に本番機で認定した Checked（版 `2026.12.12-checked2`）が、本番機で稼働しています。24,812,661 局面、必須の検査 147 件すべて合格（[記録](docs/reports/windows-20261213.md)） |
+| このリポジトリのソース | 本番の版の後で、異常時の動作の修正と公開のための整理をしたものです（版 `2026.12.13-checked3`）。2026-12-13 に、コミット `eac2268` を開発機で新しく clone してビルドし、全量検証で認定しました。24,812,661 局面、必須の検査 148 件すべて合格（[記録](docs/reports/windows-20261213-checked3.md)）。その後に変えたのは資料だけです。この版は、本番機にはまだ入れていません |
 | Fast 単独での運用 | 未移行。Checked の照合記録が[基準](docs/checked-solver.md)（§11）を満たすまで移行しません。自動では切り替わりません |
 | Linux での試験 | 小規模 E2E、結合試験、検証スクリプトの試験を、このリポジトリのソースで実行して通ることを確かめています |
 
 **Windows で未確認のもの**（公開版のソースでは、まだ Windows で実行していません）:
 
-- 「ビルド」の Windows の手順のうち、MSYS2 のパッケージの導入、やねうら王の取得、oracle と `obj-material128` を作る `make` のコマンド、`py -3` での小規模 E2E
-- `build_dev.sh` の変更（Windows の書き方の `YOSC`、改行を除いたヘッダーの照合、`obj-material128` の確認）
-- `scripts/validate_full.py`・`validate_full.cmd`（改名、新しい既定の場所、始める前の確認、終了コード）
+- `build_dev.sh` の、`obj-material128` が無いときの案内
+- `scripts/validate_full.py` の、`--backup`・`--oracle`・`--production` の既定の場所（開発機では引数で指定しました）と、不合格・省略のときの終了コード（1 と 3）
 - `test/build_msvc.cmd`（vswhere による Visual Studio の検出）と、それを使う `test/eval_candidates.sh`・`test/stress_candidate.sh`
 
 ## 資料
@@ -197,7 +205,7 @@ scripts\validate_full.cmd
 | [docs/fast-solver.md](docs/fast-solver.md) | 高速版 solver の出どころ、アルゴリズムの要点、検証 |
 | [docs/INCREMENTAL_PETA_DESIGN.md](docs/INCREMENTAL_PETA_DESIGN.md) | 差分更新の設計と実装（[要件メモ](docs/INCREMENTAL_PETA.md)、[レビュー](docs/INCREMENTAL_PETA_REVIEW.md)） |
 | [docs/analysis/fable-r2-synthesis.md](docs/analysis/fable-r2-synthesis.md) | solve の手順の分析（省略できる検査の証明など。ソースのコメントが参照している） |
-| [docs/reports/](docs/reports/) | 検証記録: [2026-10-27 の試験](docs/reports/petad-tests-20261027.md)、[障害試験](docs/reports/checked-hardening-20261212.md)、[追加レビューへの対応](docs/reports/checked-review-fixes-20261212.md)、[Windows 実機での認定](docs/reports/windows-20261213.md) |
+| [docs/reports/](docs/reports/) | 検証記録: [2026-10-27 の試験](docs/reports/petad-tests-20261027.md)、[障害試験](docs/reports/checked-hardening-20261212.md)、[追加レビューへの対応](docs/reports/checked-review-fixes-20261212.md)、Windows での認定（[本番機、checked2](docs/reports/windows-20261213.md)、[開発機、checked3](docs/reports/windows-20261213-checked3.md)） |
 | [PROVENANCE.md](PROVENANCE.md) | 各ファイルの出どころ、公開版に含めなかったもの・置き換えたもの、記録に出てくるコミット ID の対応 |
 | [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) | やねうら王と xxHash の著作権表示とライセンス |
 

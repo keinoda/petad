@@ -72,8 +72,8 @@
 - 上の表の7コミットでは、`src/` と `solver/upstream/` は開発用リポジトリと同じバイトのままで、指紋も同じ値になる。
 - 公開前の点検と修正（下）で `src/` と `solver/upstream/` を変えたので、現在のソースの指紋はこの値と違う（版は 2026.12.13-checked3）。
   現在の値は `petad --version` の `source_sha256` で分かる。
-- したがって、このリポジトリからビルドした実行ファイルは、認定されたものと同じではない。本番に入れる前に、改めて全量検証で認定する
-  （README の「全量検証と認定」）。
+- 現在のソースは、2026-12-13 に開発機で、コミット eac2268 からビルドした実行ファイルを全量検証で認定した（docs/reports/windows-20261213-checked3.md）。
+  認定はその実行ファイルだけが対象なので、ビルドし直したものを本番に入れる前には、改めて全量検証で認定する（README の「全量検証と認定」）。
 
 高速版 solver の識別子（`PETAD_FAST_SOLVER_ID`）の材料である `src/petad_fast_solver.h`・`src/solve_pipeline.h`・`src/output_compare.h` は、
 公開前の点検でも1バイトも変えていない。この3ファイルとコンパイラの版・フラグが同じなら識別子は変わらず、本番で積んでいる Fast の照合の実績
@@ -139,7 +139,8 @@ test/stress_candidate.sh、.gitignore、.gitattributes）、build_dev.sh での 
   当時のままである。
 
 Linux 上の試験（小規模 E2E、test/integration/run_tests.py、test/integration/test_validate.py）は、これらの変更の後で実行して確かめた。
-Windows 実機では、変更後のスクリプトとソースはまだ動かしていない（README の「状態」）。
+Windows では、2026-12-13 に開発機で、変更後のソースとスクリプトを使ってビルド、小規模 E2E、全量検証を行った
+（docs/reports/windows-20261213-checked3.md。まだ確かめていないものは README の「状態」）。
 
 ## ライセンス
 

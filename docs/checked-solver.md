@@ -2,7 +2,7 @@
 
 petad を `DEFAULT_SOLVER=Checked` でビルドしたときの動作、設定、記録、検証、本番への入れ方をまとめる。
 経緯と試験結果は `docs/reports/checked-hardening-20261212.md` と `docs/reports/checked-review-fixes-20261212.md`、
-Windows 実機での認定の記録は `docs/reports/windows-20261213.md`。
+Windows 実機での認定の記録は `docs/reports/windows-20261213.md`（本番機、checked2）と `docs/reports/windows-20261213-checked3.md`（開発機、checked3）。
 
 方式の名前は Ref / Checked / Fast と書く。応答の JSON では小文字（`"solver":"checked"`）、ビルドの指定では `DEFAULT_SOLVER=Checked` になる。
 
@@ -253,7 +253,7 @@ GUI は何も渡さないので、既定のままで動く。変えるときは�
   `--bash`・`--work`。README の「全量検証と認定」）。足りないものがあれば、検証を始める前に、指定すべき引数を示して止まる（終了コード 2）。
 - 候補 `petad_checked.exe` を最初に1個ビルドし、全部の実行にそれを使い、最後に SHA-256 が変わっていないことを確かめる。
   Windows では、同じ候補で先に小規模 E2E（`test/e2e/run.py`）を実行し、失敗したら全量には進まない。
-- 必須の検査（約150件。2026-12-13 の認定では147件）がすべて合格し、検査を1つも省略していないときだけ `CERTIFIED.json` を書く。それ以外は `NOT_CERTIFIED.json`。
+- 必須の検査（約150件。2026-12-13 の認定では、本番機で147件、開発機で148件）がすべて合格し、検査を1つも省略していないときだけ `CERTIFIED.json` を書く。それ以外は `NOT_CERTIFIED.json`。
   不合格があれば、候補の名前を `REJECTED_petad_checked.exe.bin` に変える。
 - 不合格になるもの: oracle と SHA-256 が違う / 出力ファイルが無い / `fast_check.identical` が true でない / 応答に必要な項目が無い /
   子がメモリ上限を確かめずに動いた / solve が GUI の待機制限に収まらない設定・実測だった /
@@ -285,6 +285,7 @@ GUI は何も渡さないので、既定のままで動く。変えるときは�
 
 本番機での実測（2026-12-13 の認定。実データ 24,812,661 局面、版 2026.12.12-checked2、採掘は停止。`docs/reports/windows-20261213.md`）:
 初回の Checked の solve は 154.8 秒。うち検査の全体が 13.0 秒で、子の計算は 9.5 秒。常駐の peak commit は 6.83 GiB、子の最大メモリは 1.25 GiB。
+同じ入力での開発機の実測（版 2026.12.13-checked3。`docs/reports/windows-20261213-checked3.md`）では、順に 111.7 秒、9.3 秒、6.7 秒、6.83 GiB、1.25 GiB。
 
 - Checked で増える時間は、グラフの指紋（solve の前と write の前）、グラフの写し、子プロセスの起動と逆辺の作り直し、Fast の solve、突き合わせ。
   合成データでは、Ref の solve の 1〜2 割だった。
@@ -302,9 +303,9 @@ GUI は何も渡さないので、既定のままで動く。変えるときは�
 
 ### 入れる前
 
-1. 採掘を止める（検証は空きメモリ 12GB 以上を要求する）。
+1. 採掘を止める（検証は空きメモリ 12GB 以上を要求する。採掘していない別の機械で検証するときは、`--min-free-gb` で変えられる）。
 2. このリポジトリの作業コピーを、入れたい commit にする。未コミットの変更が無いこと。
-3. `scripts\validate_full.cmd` を実行する。終了まで待つ（全体で1時間半ほど。2026-12-13 の実測は約97分。うち oracle が約10分）。
+3. `scripts\validate_full.cmd` を実行する。終了まで待つ（全体で1時間半ほど。2026-12-13 の実測は、本番機で約97分、開発機で約64分）。
 4. 作業フォルダー（既定は `<リポジトリ>\build\validate\<日時>\`。`PETAD_VALIDATE_WORK` か `--work` で変えられる。snapshot の10倍ほどの空きが要る）に
    `CERTIFIED.json` があることを確かめる。`NOT_CERTIFIED.json` なら入れない。`report.md` の不合格・省略の欄を見る。
 5. `CERTIFIED.json` の `candidate.sha256` を控える。
@@ -408,7 +409,7 @@ label ごと・Fast の識別子ごとに、次をすべて満たすと `eligibl
   `docs/reports/windows-20261213.md`）。その exe が本番機で稼働している。採掘と同時の負荷での時間とメモリ、GUI と組み合わせた動作、
   長期の運用は、検証としては確かめていない（運用の中で見る。§10「入れた後に見るもの」）。
 - 2026-12-13 の認定の後で、異常時の扱いを直した（版 2026.12.13-checked3。数値の設定の検査、手数が収まらない YBB の拒否、記録の累積の引き継ぎなど）。
-  ソースが変わったので、この版の exe は、改めて全量検証で認定してから本番に入れる。Fast の識別子の材料（`src/petad_fast_solver.h`・
+  この版は、2026-12-13 に開発機で全量検証を通し、認定した（`docs/reports/windows-20261213-checked3.md`）。本番機にはまだ入れていない。Fast の識別子の材料（`src/petad_fast_solver.h`・
   `src/solve_pipeline.h`・`src/output_compare.h`）は変えていない。
 - Ref の異常（終わらない・落ちる）からは守らない。Ref の solve だけで GUI の待機制限（1,800 秒）を超える場合も、petad の側では防げない。
 - 子にメモリ上限を掛けられたことを確かめられない環境では、高速版は一度も動かない（毎世代 `setup_failed`、続けば休止）。
