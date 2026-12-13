@@ -20,7 +20,7 @@ petad は、将棋の定跡（やねうら王の YBB 形式）をメモリに保
 | 採掘 | 定跡の局面を探索して増やす作業。採掘プログラムと、それを管理する GUI はこのリポジトリには含みません |
 | ペタショック化 | やねうら王の `makebook peta_shock`。定跡全体をグラフとして、末端の評価値から各局面の最善手と評価値を求め直す処理 |
 | oracle | 正しさの基準にする、やねうら王のビルド（MATERIAL 版、128bit ハッシュキー。Windows では `YO-MATERIAL.exe`） |
-| `YOSC` | Windows のビルドと全量検証が使う環境変数。やねうら王の作業コピー（`upstream/YaneuraOu`）と本番の配置（`runtime`）を持つフォルダーを指す |
+| `YOSC` | Windows のビルドと全量検証が使う環境変数。やねうら王の作業コピー（`upstream/YaneuraOu`）を置くフォルダーを指す。本番機では、本番の配置（`runtime`）もここにある |
 | Job | Windows のジョブオブジェクト。Checked は、Fast の子プロセスをこれに入れてメモリ上限を掛ける |
 | ledger（記録） | Checked の solve 1回ごとに1行残す照合の記録（`petad_checked_log/ledger-<label>.jsonl`） |
 | breaker | 子プロセスの異常が続いたときに、Fast の検査を休む仕組み |
@@ -103,7 +103,7 @@ petad は標準入力から1行1命令を受け取り、命令ごとに1行の J
    write C:\book\peta2.ybb
    ```
 
-3. それぞれの応答が `"ok":true` であることを確かめ、できた `peta2.ybb` を対局に使います。次に直したときは、2 から繰り返します。
+3. それぞれの応答が `"ok":true` であることを確かめ、できた `peta2.ybb` を対局に使います。次に直したときは、ファイル名を変えて 2 から繰り返します。
 
 - `load` と `apply` に渡すのは、ペタショック化する前の定跡です。`apply` にも、差分ではなく直した後の定跡全体を渡します。差分は petad が取ります。
 - 読み書きできるのは YBB だけです。`.db` は、[YaneuraOu-ScriptCollection](https://github.com/yaneurao/YaneuraOu-ScriptCollection) の `makebook/convert_db_to_ybb.py` などで先に変換してください。その時間は別にかかります。
@@ -111,13 +111,15 @@ petad は標準入力から1行1命令を受け取り、命令ごとに1行の J
 
 ### BookMiner と組み合わせる
 
-YBB で保存する BookMinerCpp なら、改造せずに組み合わせられます。BookMinerCpp の資料に基づく手順で、通しの試験はしていません。
+YBB で保存する BookMinerCpp なら、改造せずに組み合わせられます。2026-12-13 時点の BookMinerCpp のソースと資料に基づく手順で、通しの試験はしていません。
 
-1. BookMiner の `w` で、定跡を `book/backup/book_miner-<日時>_<局面数>.ybb` に保存します。
+1. BookMinerCpp の `w` で、定跡を `book/backup/book_miner-<日時>_<局面数>.ybb` に保存します。
 2. そのファイルを petad に `apply`（初回は `load`）し、`solve` の後、`book/backup/peta_book-<同じ日時>_<同じ局面数>.ybb` に `write` します。
-3. BookMiner の `r` で、最新の `peta_book` を読み込みます。
+3. BookMinerCpp の `r` で、最新の `peta_book` を読み込みます。GUI の自動補充（自動enqueue）は、読み込み済みの `peta_book` から次に掘る局面を選ぶので、次に `peta_book` が読み込み直されるまで、補充には petad の結果が使われます。
 
-BookMiner の自動補充は、補充のたびに BookMiner 自身が `makebook peta_shock` を実行します。自動補充も petad で行うには、BookMiner の側の改造が必要です。
+上の手順は手で行うもので、BookMiner が自分で行うペタショック化（`p`・`pl` と、GUI が定期自動保存の何回かに1回行うもの）は petad に替わりません。BookMiner は、設定の `peta_shock_engine_path` に書かれた実行ファイルを起動して `makebook peta_shock` を送ります。petad はこの呼び出しを受けられないので、ここに petad を指定しても動きません。替えるには、呼び出しを受けて、起動したままの petad に渡す実行ファイルが別に必要です。このリポジトリには含みません。
+
+GUI の自動のペタショック化は、設定の `auto_peta_shock_every_n_saves` を 0 にすると止まります（既定は 3）。止めずに使うと、BookMiner が同じ名前の `peta_book` を先に作ることがあり、その場合は petad の `write` が失敗します。
 
 ## ビルド
 
@@ -179,21 +181,27 @@ $YOSC/upstream/YaneuraOu/                     upstream.lock のコミットの�
 $YOSC/upstream/YaneuraOu/obj-material128/     oracle をビルドしたときのオブジェクト
 $YOSC/runtime/material128/YO-MATERIAL.exe     本番の oracle
 $YOSC/runtime/petad/petad.exe                 本番の petad
-$YOSC/runtime/gui/book/backup/                完成 snapshot（book_miner-<14桁>_<番号>.ybb）
+$YOSC/runtime/gui/book/backup/                完成 snapshot（book_miner-<14桁の日時>_<局面数>.ybb）
 ```
 
 ## 全量検証と認定（Windows）
 
-本番機で、実際の定跡と oracle を使って、候補の実行ファイルそのものを検証します。採掘を保存して終了し、空きメモリが 12 GiB 以上あることを確かめてから実行します。作業フォルダーには、snapshot の10倍ほどの空きディスクが要ります。
+実際の定跡と oracle を使って、候補の実行ファイルそのものを検証します。採掘していない Windows の機械で実行します。
 
-採掘していない別の機械でも実行できます。空きメモリの条件は `--min-free-gb` で変えられます（既定は 12）。約2,481万局面での実測の最大は、petad が 8.1 GiB、oracle が約 7.7 GiB でした。
+1. 「ビルド」の手順で、やねうら王の作業コピーと oracle を用意します。
+2. 続いた2つの snapshot と、いま本番で動いている petad の写しを、その機械にコピーします。
+3. コマンド プロンプトで、petad のリポジトリの直下から、場所を指定して実行します。
 
 ```
 set YOSC=C:\path\to\work
-scripts\validate_full.cmd
+scripts\validate_full.cmd --snapshot C:\input\new.ybb --previous C:\input\old.ybb --production C:\input\petad.exe --oracle "%YOSC%\upstream\YaneuraOu\YO-MATERIAL.exe"
 ```
 
-入力と道具の場所は、引数で個別に指定できます（`scripts\validate_full.cmd --oracle C:\...\YO-MATERIAL.exe` のように渡します）。
+- 空きメモリが 12 GiB 以上ないと始めません。この条件は `--min-free-gb` で変えられます。約2,481万局面での実測の最大は、petad が 8.1 GiB、oracle が約 7.7 GiB でした（開発機では `--min-free-gb 9` で実行しました）。
+- 作業フォルダーには、snapshot の10倍ほどの空きディスクが要ります。
+- 本番機で実行するときは、先に採掘を保存して終了します。「ビルド」の節の配置になっていれば、引数は要りません。
+
+引数の一覧:
 
 | 引数 | 既定 | 内容 |
 |---|---|---|
@@ -206,7 +214,7 @@ scripts\validate_full.cmd
 
 - 候補を1つビルドし、そのファイル自体を検証します。先に小規模 E2E を実行し、失敗したら全量には進みません。
 - snapshot、oracle、本番の petad、bash、`YOSC` のどれかが見つからなければ、指定すべき引数を示して、始める前に止まります。
-- git の作業コピーに未コミットの変更があると始めません。
+- git で clone した作業コピーで、コマンド プロンプトから `git` が使えることが必要です（Git for Windows など。「ビルド」で MSYS2 に入れる git は、コマンド プロンプトからは見つかりません）。未コミットの変更があると始めません。
 - 結果は作業フォルダーの `report.md`・`report.json` と、`CERTIFIED.json` または `NOT_CERTIFIED.json` です。必須の検査（約150件。2026-12-13 の認定では、本番機で147件、開発機で148件）がすべて実行されて合格したときだけ `CERTIFIED.json` を出します。
 - 終了コード: 0 = 認定、1 = 不合格あり、3 = 不合格は無いが検査を省略したので認定しない、2 = 始められなかった。
 - 所要時間は1時間から1時間半ほどです（2026-12-13 の実測は、本番機で約97分、開発機で約64分）。
